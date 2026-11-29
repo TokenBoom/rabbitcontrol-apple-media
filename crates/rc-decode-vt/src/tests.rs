@@ -1,0 +1,318 @@
+use super::*;
+
+/// 坑 #7：bitstream_format 与编码端声明不符时，构造期报错且信息指明
+/// 两种封装（AVCC 输入不能喂给本解码器）。
+#[test]
+fn config_rejects_mismatched_bitstream_format() {
+    let err = VtDecoderConfig {
+        bitstream_format: BitstreamFormat::Avcc,
+        ..VtDecoderConfig::default()
+    }
+    .validate()
+    .expect_err("AVCC 声明必须被拒");
+    assert!(
+        matches!(&err, rc_types::Error::InvalidConfig(msg)
+            if msg.contains("annexb") && msg.contains("avcc")),
+        "错误信息必须同时点出期望（annexb）与实际（avcc），实际 {err:?}"
+    );
+    // 合法配置（默认）通过；零上限被拒。
+    assert!(VtDecoderConfig::default().validate().is_ok());
+    let zero = VtDecoderConfig {
+        max_resolution: Resolution::new(0, 1080),
+        ..VtDecoderConfig::default()
+    }
+    .validate()
+    .expect_err("零分辨率必须被拒");
+    assert!(matches!(zero, rc_types::Error::InvalidConfig(_)));
+}
+
+/// D4 语义（纯状态机）：初始断链；IDR 重建；断链后粘住直到下一个 IDR。
+#[test]
+fn ref_chain_gate_need_keyframe_semantics() {
+    let mut gate = RefChainGate::new();
+    assert!(!gate.is_ok(), "首个 IDR 之前链必然断裂");
+    gate.break_chain();
+    assert!(!gate.is_ok(), "断链是幂等的");
+    gate.mark_idr_decoded();
+    assert!(gate.is_ok(), "解出 IDR 后链重建");
+    gate.break_chain();
+    assert!(!gate.is_ok(), "解码失败/跳帧重新断链");
+    gate.mark_idr_decoded();
+    assert!(gate.is_ok(), "恢复路径：下一个 IDR");
+}
+
+/// 无 GPU 的 macOS 单元测试：构造不碰 FFI、链断早退不碰 FFI——整个测试
+/// 不创建任何 VideoToolbox 会话（纯逻辑路径全覆盖）。
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod gates_no_gpu {
+    use crate::*;
+    use rc_decode::{DecodeOutput, Decoder};
+    use rc_types::{Error, FrameKind, Timestamp};
+
+    /// 拼一段合法 Annex-B 单 NAL 帧（头字节由调用方给）。
+    fn frame_of(header: u8) -> Vec<u8> {
+        let mut v = vec![0x00, 0x00, 0x00, 0x01];
+        v.push(header);
+        v.extend_from_slice(&[0x42; 8]);
+        v
+    }
+
+    /// D4（入口段）+ 畸形拒绝 + deadline 语义：首个 IDR 之前 P 帧返回
+    /// NeedKeyframe 并置位标志；不带参数集的 IDR 无法引导 → 同样
+    /// NeedKeyframe；畸形输入与 kind 谎报在进任何 FFI 之前被拒；预计完成
+    /// 超过截止 → Timeout 且不消耗帧号。
+    #[test]
+    fn decoder_gates_before_first_idr_and_malformed_input() {
+        let mut dec = VtDecoder::new(VtDecoderConfig::default()).expect("默认配置合法");
+        assert!(dec.needs_keyframe(), "从未解出 IDR：初始即缺关键帧");
+
+        // P 帧（合法 Annex-B、非 IDR slice）：NeedKeyframe，不 panic（D4）。
+        match dec
+            .decode(&frame_of(0x41), FrameKind::P, Timestamp(10_000_000))
+            .expect("缺参考不是错误")
+        {
+            DecodeOutput::NeedKeyframe => {}
+            other => panic!("缺参考的 P 帧应返回 NeedKeyframe，实际 {other:?}"),
+        }
+        assert!(dec.needs_keyframe());
+
+        // 畸形输入（非起始码开头 / 空输入）：InvalidFrame，绝不进 FFI。
+        for garbage in [vec![0x00, 0x65, 1, 2], Vec::new()] {
+            let err = dec
+                .decode(&garbage, FrameKind::P, Timestamp(10_000_000))
+                .expect_err("畸形输入必须报错");
+            assert!(
+                matches!(err, Error::InvalidFrame(ref msg) if msg.contains("Annex-B")),
+                "应报 InvalidFrame 并点出 Annex-B，实际 {err:?}"
+            );
+        }
+
+        // kind 谎报：声明 IDR 但无 IDR slice / 声明 P 但含 IDR slice。
+        let err = dec
+            .decode(&frame_of(0x41), FrameKind::Idr, Timestamp(10_000_000))
+            .expect_err("谎报必须被拒");
+        assert!(matches!(err, Error::InvalidFrame(_)));
+        let err = dec
+            .decode(&frame_of(0x65), FrameKind::P, Timestamp(10_000_000))
+            .expect_err("谎报必须被拒");
+        assert!(matches!(err, Error::InvalidFrame(_)));
+
+        // 不带参数集的 IDR（无会话可沿用）：无法引导 → NeedKeyframe。
+        match dec
+            .decode(&frame_of(0x65), FrameKind::Idr, Timestamp(10_000_000))
+            .expect("无法引导不是错误（请求关键帧即可恢复）")
+        {
+            DecodeOutput::NeedKeyframe => {}
+            other => panic!("无从建会话的 IDR 应返回 NeedKeyframe，实际 {other:?}"),
+        }
+        assert!(dec.needs_keyframe());
+
+        // deadline 预检：截止时刻小于预估完成时刻 → Timeout，且不消耗帧号。
+        let before = dec.submitted_frames();
+        let err = dec
+            .decode(&frame_of(0x41), FrameKind::P, Timestamp(1_000))
+            .expect_err("预计完成超过截止必须超时");
+        assert!(matches!(err, Error::Timeout(_)), "实际 {err:?}");
+        assert_eq!(dec.submitted_frames(), before, "超时路径不消耗帧号");
+
+        // flush：无缓冲，恒 Ok。
+        dec.flush().expect("进一出一的实现没有缓冲");
+    }
+
+    #[test]
+    fn hevc_decoder_gates_and_config_validation() {
+        assert!(VtDecoderConfig {
+            codec: Codec::Hevc,
+            ..VtDecoderConfig::default()
+        }
+        .validate()
+        .is_ok());
+        assert!(VtDecoderConfig {
+            codec: Codec::Av1,
+            ..VtDecoderConfig::default()
+        }
+        .validate()
+        .is_err());
+
+        let mut dec = VtDecoder::new(VtDecoderConfig {
+            codec: Codec::Hevc,
+            ..VtDecoderConfig::default()
+        })
+        .expect("HEVC 配置合法");
+        assert!(dec.needs_keyframe());
+
+        // HEVC TRAIL_R (nal_type 1 -> byte0 = 0x02) + layer/tid byte1 = 0x01
+        let hevc_p = vec![0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0x42, 0x43];
+        // HEVC IDR_W_RADL (nal_type 19 -> byte0 = 0x26) + byte1 = 0x01
+        let hevc_idr = vec![0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0x42, 0x43];
+
+        assert!(matches!(
+            dec.decode(&hevc_p, FrameKind::P, Timestamp(10_000_000)),
+            Ok(DecodeOutput::NeedKeyframe)
+        ));
+        assert!(matches!(
+            dec.decode(&hevc_idr, FrameKind::Idr, Timestamp(10_000_000)),
+            Ok(DecodeOutput::NeedKeyframe)
+        ));
+        assert!(dec
+            .decode(&hevc_p, FrameKind::Idr, Timestamp(10_000_000))
+            .is_err());
+        assert!(dec
+            .decode(&hevc_idr, FrameKind::P, Timestamp(10_000_000))
+            .is_err());
+        assert!(dec
+            .decode(
+                &[0x00, 0x00, 0x00, 0x01, 0x26],
+                FrameKind::Idr,
+                Timestamp(10_000_000)
+            )
+            .is_err());
+
+        // 2-deep 流水线解码门禁：支持流水线、未见 IDR 时 submit_decode 返回 NeedKeyframe。
+        assert!(dec.supports_pipelined_decode());
+        assert_eq!(dec.in_flight_count(), 0);
+        assert!(matches!(
+            dec.submit_decode(1, &hevc_p, FrameKind::P, Timestamp(10_000_000)),
+            Ok(rc_decode::DecodeSubmitStatus::NeedKeyframe)
+        ));
+        assert!(matches!(
+            dec.submit_decode(2, &hevc_idr, FrameKind::Idr, Timestamp(10_000_000)),
+            Ok(rc_decode::DecodeSubmitStatus::NeedKeyframe)
+        ));
+        assert_eq!(dec.in_flight_count(), 0);
+        assert!(dec
+            .recv_decoded(std::time::Duration::ZERO)
+            .expect("无在途帧返回 Ok(None)")
+            .is_none());
+    }
+
+    #[test]
+    fn advance_clock_span_does_not_double_count_overlapping_pipelined_frames() {
+        let mut dec = VtDecoder::new(VtDecoderConfig::default()).expect("配置合法");
+        let t0 = std::time::Instant::now();
+        let t1 = t0 + std::time::Duration::from_micros(1_500);
+        let t2_start = t0 + std::time::Duration::from_micros(200);
+        let t2_done = t0 + std::time::Duration::from_micros(2_000);
+
+        let ts1 = dec.advance_clock_span(t0, t1);
+        let ts2 = dec.advance_clock_span(t2_start, t2_done);
+        assert_eq!(ts1.0, 1_500, "首帧应计入完整 1500us");
+        assert_eq!(
+            ts2.0, 2_000,
+            "重叠帧仅计入非重叠增量 500us（总计 2000us），不得双算为 3300us"
+        );
+    }
+
+    #[test]
+    fn av1_config_validation_probe_and_decoder_gates() {
+        // 1) 动态硬件 AV1 探测可安全调用（M1/M2 返回 false，M3/M4/A17 Pro+ 返回 true，绝不崩溃）。
+        let hw_av1 = supports_hardware_av1_decode();
+
+        // 2) 配置校验：AV1 必须匹配 BitstreamFormat::Obu；H264/HEVC 拒绝 Obu。
+        assert!(VtDecoderConfig {
+            codec: Codec::Av1,
+            bitstream_format: BitstreamFormat::Obu,
+            ..VtDecoderConfig::default()
+        }
+        .validate()
+        .is_ok());
+        assert!(VtDecoderConfig {
+            codec: Codec::Av1,
+            bitstream_format: BitstreamFormat::AnnexB,
+            ..VtDecoderConfig::default()
+        }
+        .validate()
+        .is_err());
+        assert!(VtDecoderConfig {
+            codec: Codec::Av1,
+            bitstream_format: BitstreamFormat::Avcc,
+            ..VtDecoderConfig::default()
+        }
+        .validate()
+        .is_err());
+        assert!(VtDecoderConfig {
+            codec: Codec::H264,
+            bitstream_format: BitstreamFormat::Obu,
+            ..VtDecoderConfig::default()
+        }
+        .validate()
+        .is_err());
+
+        // 3) 门禁与无 GPU/不支持硬件行为验证。
+        let mut dec = VtDecoder::new(VtDecoderConfig {
+            codec: Codec::Av1,
+            bitstream_format: BitstreamFormat::Obu,
+            ..VtDecoderConfig::default()
+        })
+        .expect("AV1 OBU 配置合法");
+        assert!(dec.needs_keyframe());
+        assert!(dec.supports_pipelined_decode());
+
+        // 构造单 OBU 帧：OBU_FRAME (type=6, has_size=1 -> header=0x32)
+        // INTER_FRAME: show_existing=0, frame_type=1 -> payload[0] = 0x20
+        let av1_p = vec![0x32, 0x03, 0x20, 0x11, 0x22];
+        // KEY_FRAME（无 Sequence Header）: show_existing=0, frame_type=0 -> payload[0] = 0x10
+        let av1_idr_no_seq = vec![0x32, 0x03, 0x10, 0x33, 0x44];
+
+        // 首个 IDR 之前 P 帧 -> NeedKeyframe
+        assert!(matches!(
+            dec.decode(&av1_p, FrameKind::P, Timestamp(10_000_000)),
+            Ok(DecodeOutput::NeedKeyframe)
+        ));
+        // 无 Sequence Header 的关键帧（无会话可沿用）-> NeedKeyframe
+        assert!(matches!(
+            dec.decode(&av1_idr_no_seq, FrameKind::Idr, Timestamp(10_000_000)),
+            Ok(DecodeOutput::NeedKeyframe)
+        ));
+        // kind 谎报拒绝
+        assert!(matches!(
+            dec.decode(&av1_p, FrameKind::Idr, Timestamp(10_000_000)),
+            Err(Error::InvalidFrame(_))
+        ));
+        assert!(matches!(
+            dec.decode(&av1_idr_no_seq, FrameKind::P, Timestamp(10_000_000)),
+            Err(Error::InvalidFrame(_))
+        ));
+        // 畸形 OBU（forbidden bit = 1）拒绝
+        assert!(matches!(
+            dec.decode(&[0xb2, 0x01, 0x00], FrameKind::Idr, Timestamp(10_000_000)),
+            Err(Error::InvalidFrame(_))
+        ));
+        // deadline 预检超时
+        assert!(matches!(
+            dec.decode(&av1_p, FrameKind::P, Timestamp(1_000)),
+            Err(Error::Timeout(_))
+        ));
+
+        // 带合法 Sequence Header + KEY_FRAME：
+        // - 超出 max_resolution 在进 FFI 前报 InvalidFrame；
+        // - 在不支持 AV1 硬解的机器（如 M1/M2）上明确返回 Error::Decoder 且不崩溃。
+        let seq_payload = crate::av1_obu::tests_helper_seq_payload(1920, 1080, 8, 0, false);
+        let mut idr_with_seq = Vec::new();
+        idr_with_seq.push((crate::av1_obu::OBU_SEQUENCE_HEADER << 3) | 0x02);
+        crate::av1_obu::write_leb128(seq_payload.len() as u32, &mut idr_with_seq);
+        idr_with_seq.extend_from_slice(&seq_payload);
+        idr_with_seq.extend_from_slice(&av1_idr_no_seq);
+
+        let mut small_dec = VtDecoder::new(VtDecoderConfig {
+            codec: Codec::Av1,
+            bitstream_format: BitstreamFormat::Obu,
+            max_resolution: Resolution::new(1280, 720),
+        })
+        .expect("small AV1 config valid");
+        assert!(matches!(
+            small_dec.decode(&idr_with_seq, FrameKind::Idr, Timestamp(10_000_000)),
+            Err(Error::InvalidFrame(ref msg)) if msg.contains("1920x1080")
+        ));
+
+        if !hw_av1 {
+            let err = dec
+                .decode(&idr_with_seq, FrameKind::Idr, Timestamp(10_000_000))
+                .expect_err("不支持 AV1 硬解的设备必须明确返回错误");
+            assert!(
+                matches!(err, Error::Decoder(ref msg) if msg.contains("AV1")),
+                "期望 Error::Decoder(AV1 unsupported)，实际 {err:?}"
+            );
+        }
+    }
+}
