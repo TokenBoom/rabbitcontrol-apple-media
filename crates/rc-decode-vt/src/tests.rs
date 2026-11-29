@@ -315,4 +315,42 @@ mod gates_no_gpu {
             );
         }
     }
+
+    #[test]
+    fn custom_block_buffer_zero_copy_recycles_vec_on_drop_and_rejects_empty() {
+        let pool = crate::ffi::block_buf::new_buffer_pool();
+        let mut buf = Vec::with_capacity(4096);
+        buf.extend_from_slice(&[0xABu8; 512]);
+        let ptr_addr = buf.as_ptr() as usize;
+
+        let block = crate::ffi::block_buf::create_block_buffer_owned(buf, &pool)
+            .expect("create_block_buffer_owned should succeed");
+        assert!(pool.lock().unwrap().is_empty());
+        drop(block);
+
+        let reused = crate::ffi::block_buf::take_scratch_buffer(&pool);
+        assert_eq!(
+            reused.as_ptr() as usize,
+            ptr_addr,
+            "释放后底层内存应原样回收入池"
+        );
+        assert_eq!(reused.len(), 0);
+        assert!(reused.capacity() >= 4096);
+
+        assert!(
+            crate::ffi::block_buf::create_block_buffer_owned(Vec::new(), &pool).is_err(),
+            "空样本缓冲应明确拒绝"
+        );
+    }
+
+    #[test]
+    fn optional_decoder_property_symbols_resolve_safely() {
+        let k2 = crate::ffi::block_buf::optional_output_pool_min_buffers_key();
+        let k3 = crate::ffi::block_buf::optional_allow_dim_change_key();
+        assert_eq!(
+            k2,
+            crate::ffi::block_buf::optional_output_pool_min_buffers_key()
+        );
+        assert_eq!(k3, crate::ffi::block_buf::optional_allow_dim_change_key());
+    }
 }

@@ -236,8 +236,10 @@ mod platform {
         obu_scratch: Vec<crate::av1_obu::ObuRange>,
         /// 当前 AV1 会话 Sequence Header 的 `reduced_still_picture_header` 标志。
         av1_reduced_still_header: bool,
-        /// 可复用的 AVCC/HVCC/AV1 sample 拼装暂存区（避免每帧重复分配 `Vec<u8>`）。
+        /// 可复用的 AVCC/HVCC/AV1 sample 拼装暂存区（零拷贝移交 `CMBlockBuffer`）。
         avcc_scratch: Vec<u8>,
+        /// 由 `CMBlockBufferCustomBlockSource::FreeBlock` 自动归还的 sample 缓冲池。
+        avcc_pool: ffi::block_buf::AvccBufferPool,
     }
 
     impl fmt::Debug for VtDecoder {
@@ -273,6 +275,7 @@ mod platform {
                 obu_scratch: Vec::new(),
                 av1_reduced_still_header: false,
                 avcc_scratch: Vec::new(),
+                avcc_pool: ffi::block_buf::new_buffer_pool(),
             })
         }
 
@@ -375,8 +378,13 @@ mod platform {
                         .ok_or_else(|| Error::Decoder("会话帧号耗尽 u64".to_string()))?;
                     // 提交前即推进 frame_id，即使 VT 返回非零错误也绝不复用 submit_id（防邮箱碰撞）。
                     self.frame_id = submit_id;
+                    let owned_avcc = std::mem::replace(
+                        &mut self.avcc_scratch,
+                        ffi::block_buf::take_scratch_buffer(&self.avcc_pool),
+                    );
                     if let Err(e) = session.submit_decode_frame(
-                        &self.avcc_scratch,
+                        owned_avcc,
+                        &self.avcc_pool,
                         submit_id,
                         token,
                         content_is_idr,
@@ -486,7 +494,11 @@ mod platform {
             let raw_wait_us = deadline_ts.0.saturating_sub(self.clock_us).max(1);
             let wait = Duration::from_micros(u64::from(raw_wait_us.min(max_wait_us)));
             let started = Instant::now();
-            match session.decode_frame(&self.avcc_scratch, frame_id, wait) {
+            let owned_avcc = std::mem::replace(
+                &mut self.avcc_scratch,
+                ffi::block_buf::take_scratch_buffer(&self.avcc_pool),
+            );
+            match session.decode_frame(owned_avcc, &self.avcc_pool, frame_id, wait) {
                 Ok(out) => {
                     let done_ts = self.advance_clock_span(started, Instant::now());
                     if content_is_idr {

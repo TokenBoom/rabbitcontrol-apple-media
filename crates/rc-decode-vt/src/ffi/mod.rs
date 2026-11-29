@@ -33,6 +33,8 @@
 // 见模块文档：本模块是 crate 内唯一允许 unsafe 的地方。
 #![allow(unsafe_code)]
 
+pub(crate) mod block_buf;
+
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::fmt;
@@ -45,10 +47,9 @@ use objc2_core_foundation::{
     CFDictionary, CFRetained, CFString,
 };
 use objc2_core_media::{
-    kCMBlockBufferAlwaysCopyDataFlag,
-    kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms, CMBlockBuffer,
-    CMFormatDescription, CMSampleBuffer, CMSampleTimingInfo, CMTime, CMTimeFlags,
-    CMVideoFormatDescriptionCreate, CMVideoFormatDescriptionCreateFromH264ParameterSets,
+    kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms, CMFormatDescription,
+    CMSampleBuffer, CMSampleTimingInfo, CMTime, CMTimeFlags, CMVideoFormatDescriptionCreate,
+    CMVideoFormatDescriptionCreateFromH264ParameterSets,
     CMVideoFormatDescriptionCreateFromHEVCParameterSets, CMVideoFormatDescriptionGetDimensions,
 };
 use objc2_core_video::{CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWidth};
@@ -695,42 +696,22 @@ impl DecompressionSession {
                 "设置 kVTDecompressionPropertyKey_RealTime (D3) 失败: OSStatus {status}"
             ));
         }
+        block_buf::apply_best_effort_decoder_properties(created.session.as_ptr());
         Ok(created)
     }
 
     fn build_sample_buffer(
         &self,
-        avcc: &[u8],
+        avcc: Vec<u8>,
+        pool: &block_buf::AvccBufferPool,
         pts_frame_id: u64,
     ) -> Result<CFRetained<CMSampleBuffer>, DecodeFailure> {
-        // 1. AVCC → CMBlockBuffer（kCFAllocatorNull + AlwaysCopyDataFlag）。
-        // SAFETY: 只读 extern static 常量（框架加载时初始化、永不释放）。
-        let null_allocator = unsafe { objc2_core_foundation::kCFAllocatorNull }
-            .ok_or_else(|| DecodeFailure::Failed("kCFAllocatorNull 常量缺失".to_string()))?;
-        let mut block_out: *mut CMBlockBuffer = std::ptr::null_mut();
-        // SAFETY: memory_block 指向 avcc（同步调用期间存活），Null 分配器承诺
-        // CMBlockBuffer 释放时不动它；AlwaysCopyDataFlag 让 CoreMedia 把字节
-        // 拷进自有内存，avcc 生命周期从此独立（安全支持异步流水线）。
-        let status = unsafe {
-            CMBlockBuffer::create_with_memory_block(
-                None,
-                avcc.as_ptr().cast_mut().cast::<c_void>(),
-                avcc.len(),
-                Some(null_allocator),
-                std::ptr::null(),
-                0,
-                avcc.len(),
-                kCMBlockBufferAlwaysCopyDataFlag,
-                NonNull::from(&mut block_out),
-            )
-        };
-        if status != 0 || block_out.is_null() {
-            return Err(DecodeFailure::Failed(format!(
+        // 1. AVCC → CMBlockBuffer（CustomBlockSource 零拷贝移交 + FreeBlock 自动归还回收池）。
+        let block = block_buf::create_block_buffer_owned(avcc, pool).map_err(|status| {
+            DecodeFailure::Failed(format!(
                 "CMBlockBufferCreateWithMemoryBlock 失败: OSStatus {status}"
-            )));
-        }
-        // SAFETY: 上面已判空；Create 成功时 block_out 是 +1 所有权引用。
-        let block = unsafe { CFRetained::from_raw(NonNull::new_unchecked(block_out)) };
+            ))
+        })?;
 
         // 2. CMSampleBuffer（1 个样本 + 1 条单调 PTS timing；无 B 帧不设 DTS）。
         let timing = [CMSampleTimingInfo {
@@ -881,7 +862,8 @@ impl DecompressionSession {
     /// 仅当 VT 意外走异步分支时以 `sync_cond.wait_timeout` 有界等待。
     pub(crate) fn decode_frame(
         &mut self,
-        avcc: &[u8],
+        avcc: Vec<u8>,
+        pool: &block_buf::AvccBufferPool,
         frame_id: u64,
         wait: Duration,
     ) -> Result<OwnedDecodeOutput, DecodeFailure> {
@@ -889,7 +871,7 @@ impl DecompressionSession {
         if !self.in_flight.is_empty() || self.mailbox_dirty {
             self.wait_and_clear();
         }
-        let sample = self.build_sample_buffer(avcc, frame_id)?;
+        let sample = self.build_sample_buffer(avcc, pool, frame_id)?;
 
         // 同步路径传 source_frame_refcon = null，回调写入 sync_slot（无 Condvar 唤醒）。
         let mut info_flags: u32 = 0;
@@ -970,7 +952,8 @@ impl DecompressionSession {
     /// 2-deep 异步提交一帧（`kVTDecodeFrame_EnableAsynchronousDecompression`，非阻塞）。
     pub(crate) fn submit_decode_frame(
         &mut self,
-        avcc: &[u8],
+        avcc: Vec<u8>,
+        pool: &block_buf::AvccBufferPool,
         submit_id: u64,
         token: u64,
         content_is_idr: bool,
@@ -986,11 +969,11 @@ impl DecompressionSession {
         }
         // 非零 refcon 确保回调路由到异步 mailbox（0 保留给同步快路径）。
         let refcon_id = submit_id.max(1);
-        let sample = self.build_sample_buffer(avcc, refcon_id)?;
+        let sample = self.build_sample_buffer(avcc, pool, refcon_id)?;
         let started = Instant::now();
         let mut info_flags: u32 = 0;
-        // SAFETY: 会话与 sample 有效；AlwaysCopyDataFlag 保证 sample 自持码流内存；
-        // refcon_id 为非零帧号（回调只按整数读取，不解引用）。
+        // SAFETY: 会话与 sample 有效；CMBlockBuffer 通过 CustomBlockSource 拥有该帧独立 Vec 缓冲
+        //（释放时自动归还回收池）；refcon_id 为非零帧号（回调只按整数读取，不解引用）。
         let status = unsafe {
             raw::VTDecompressionSessionDecodeFrame(
                 self.session.as_ptr(),
