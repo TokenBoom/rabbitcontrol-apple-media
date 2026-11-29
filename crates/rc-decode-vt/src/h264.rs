@@ -134,6 +134,53 @@ pub(crate) fn parameter_sets_from_ranges<'a>(
     (sps, pps)
 }
 
+/// 构造 H.264 参数集缓存键 `[sps_len:be16][sps][pps_len:be16][pps]`。
+pub(crate) fn build_params_key(sps: &[u8], pps: &[u8]) -> Option<Vec<u8>> {
+    let sps_len = u16::try_from(sps.len()).ok()?;
+    let pps_len = u16::try_from(pps.len()).ok()?;
+    let mut key = Vec::with_capacity(4 + sps.len() + pps.len());
+    key.extend_from_slice(&sps_len.to_be_bytes());
+    key.extend_from_slice(sps);
+    key.extend_from_slice(&pps_len.to_be_bytes());
+    key.extend_from_slice(pps);
+    Some(key)
+}
+
+/// 零分配校验已缓存参数集键 `[sps_len:be16][sps][pps_len:be16][pps]`
+/// 是否与当前 IDR 的 `(sps, pps)` 完全一致。
+#[inline]
+pub(crate) fn params_key_matches(cur: &[u8], sps: &[u8], pps: &[u8]) -> bool {
+    let Some(expected) = 4usize
+        .checked_add(sps.len())
+        .and_then(|n| n.checked_add(pps.len()))
+    else {
+        return false;
+    };
+    if cur.len() != expected {
+        return false;
+    }
+    let Ok(sl) = u16::try_from(sps.len()) else {
+        return false;
+    };
+    let Ok(pl) = u16::try_from(pps.len()) else {
+        return false;
+    };
+    let mut off = 0;
+    if cur[off..off + 2] != sl.to_be_bytes() {
+        return false;
+    }
+    off += 2;
+    if &cur[off..off + sps.len()] != sps {
+        return false;
+    }
+    off += sps.len();
+    if cur[off..off + 2] != pl.to_be_bytes() {
+        return false;
+    }
+    off += 2;
+    &cur[off..off + pps.len()] == pps
+}
+
 /// 从 NAL 序列里取第一组参数集：`(SPS, PPS)`（载荷含 NAL 头字节）。
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parameter_sets<'a>(
@@ -634,5 +681,27 @@ mod tests {
         // 畸形：太短（连 profile/level 都不完整）、空载荷。
         assert!(sps_dimensions(&[0x67, 0x42]).is_none());
         assert!(sps_dimensions(&[]).is_none());
+    }
+
+    #[test]
+    fn params_key_detects_sps_and_pps_changes_without_boundary_collision() {
+        let sps = nal(0x67, &[0x42, 0x00, 0x1e]);
+        let pps1 = nal(0x68, &[0xce, 0x38, 0x80]);
+        let pps2 = nal(0x68, &[0xce, 0x3c, 0x80]);
+
+        let key = build_params_key(&sps, &pps1).expect("valid key");
+        assert!(params_key_matches(&key, &sps, &pps1));
+        assert!(
+            !params_key_matches(&key, &sps, &pps2),
+            "PPS-only update must invalidate cached key"
+        );
+
+        let sps2 = nal(0x67, &[0x42, 0x00, 0x1f]);
+        assert!(!params_key_matches(&key, &sps2, &pps1));
+
+        // 长度前缀防边界碰撞：[1, 2] + [3] 与 [1] + [2, 3] 不得混淆。
+        let split_key = build_params_key(&[1, 2], &[3]).unwrap();
+        assert!(params_key_matches(&split_key, &[1, 2], &[3]));
+        assert!(!params_key_matches(&split_key, &[1], &[2, 3]));
     }
 }

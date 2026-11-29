@@ -26,6 +26,7 @@ use rc_types::{Error, Result, Timestamp};
 mod clipboard;
 #[cfg(any(target_os = "ios", test))]
 mod playback;
+mod proxy;
 
 #[cfg(target_os = "ios")]
 struct PlaybackProvider;
@@ -281,6 +282,10 @@ impl PlatformMediaProvider for AppleMediaProvider {
 struct AppleMediaHooks;
 
 impl rc_client_core::platform::ClientPlatformHooks for AppleMediaHooks {
+    fn resolve_system_proxy(&self) -> Option<rc_client_core::proxy::ProxyConfig> {
+        proxy::resolve_system_proxy()
+    }
+
     fn create_hardware_renderer(
         &self,
         width: u32,
@@ -510,6 +515,15 @@ mod tests {
             assert!(av1_res.is_ok());
         } else {
             assert!(matches!(av1_res, Err(Error::Decoder(_))));
+        }
+    }
+
+    #[test]
+    fn apple_media_hooks_resolve_system_proxy_returns_valid_or_none() {
+        use rc_client_core::platform::ClientPlatformHooks;
+        let hooks = super::AppleMediaHooks;
+        if let Some(cfg) = hooks.resolve_system_proxy() {
+            assert!(cfg.validate().is_ok());
         }
     }
 }

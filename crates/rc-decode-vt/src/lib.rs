@@ -222,7 +222,7 @@ mod platform {
         drained_outputs: VecDeque<(ffi::PipelinedDecodeOutput, bool)>,
         /// 上一帧交付给调用方的输出缓冲保活引用（下一次 `decode` / `recv_decoded` / 销毁前有效）。
         last_output: Option<ffi::OwnedDecodeOutput>,
-        /// 当前会话对应的参数集键（H.264 为 SPS；HEVC 为 VPS||SPS||PPS，检测变化与分辨率切换）。
+        /// 当前会话对应的参数集键（H.264 为 SPS||PPS；HEVC 为 VPS||SPS||PPS；AV1 为 av1C，检测变化与分辨率切换）。
         session_params: Option<Vec<u8>>,
         /// 会话内单调帧号（邮箱匹配 + PTS 单调；提交前递增永不复用）。
         frame_id: u64,
@@ -282,6 +282,11 @@ mod platform {
         /// 已提交给 VideoToolbox 的帧数（测试断言「进一出一」用）。
         pub fn submitted_frames(&self) -> u64 {
             self.frame_id
+        }
+
+        #[cfg(test)]
+        pub(crate) fn set_test_session_params(&mut self, key: Vec<u8>) {
+            self.session_params = Some(key);
         }
 
         /// 当前活跃会话中是否存在尚未回调的 IDR（不计入旧销毁会话的 `drained_outputs`）。
@@ -630,7 +635,7 @@ mod platform {
                 match (sps, pps) {
                     (Some(sps), Some(pps)) => {
                         let needs_rebuild = match self.session_params.as_deref() {
-                            Some(cur) => cur != sps,
+                            Some(cur) => !crate::h264::params_key_matches(cur, sps, pps),
                             None => true,
                         };
                         if needs_rebuild {
@@ -645,7 +650,10 @@ mod platform {
                                     )));
                                 }
                             }
-                            Some((sps, pps))
+                            let key = crate::h264::build_params_key(sps, pps).ok_or_else(|| {
+                                Error::InvalidFrame("H.264 SPS/PPS 长度超过 u16::MAX".to_string())
+                            })?;
+                            Some((sps, pps, key))
                         } else {
                             None
                         }
@@ -674,10 +682,10 @@ mod platform {
                 ));
             }
 
-            if let Some((sps, pps)) = pending_rebuild {
+            if let Some((sps, pps, key)) = pending_rebuild {
                 let new_session =
                     ffi::DecompressionSession::new(sps, pps).map_err(Error::Decoder)?;
-                self.replace_session(new_session, sps.to_vec(), pipelined);
+                self.replace_session(new_session, key, pipelined);
             }
 
             Ok(PrepareOutcome::Ready { content_is_idr })

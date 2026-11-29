@@ -353,4 +353,43 @@ mod gates_no_gpu {
         );
         assert_eq!(k3, crate::ffi::block_buf::optional_allow_dim_change_key());
     }
+
+    #[test]
+    fn h264_pps_only_change_triggers_format_rebuild() {
+        let mut dec = VtDecoder::new(VtDecoderConfig::default()).expect("配置合法");
+        let sps = [0x67, 0x42, 0x00, 0x1e, 0x9a];
+        let pps1 = [0x68, 0xce, 0x38, 0x80];
+        let pps2 = [0x68, 0xce, 0x3c, 0x80];
+        let idr_slice = [0x65, 0x88, 0x84, 0x21, 0x00];
+
+        let mut frame_same = Vec::new();
+        for nal in [&sps[..], &pps1[..], &idr_slice[..]] {
+            frame_same.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+            frame_same.extend_from_slice(nal);
+        }
+
+        let mut frame_pps_changed = Vec::new();
+        for nal in [&sps[..], &pps2[..], &idr_slice[..]] {
+            frame_pps_changed.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+            frame_pps_changed.extend_from_slice(nal);
+        }
+
+        // 模拟已建会话的参数集键 (sps, pps1)，但保持 session=None 以便观察是否触发 rebuild 路径。
+        dec.set_test_session_params(crate::h264::build_params_key(&sps, &pps1).unwrap());
+
+        // 相同 SPS + 相同 PPS1：needs_rebuild=false -> 不触发格式重建，因 session=None 返回 NeedKeyframe。
+        assert!(matches!(
+            dec.decode(&frame_same, FrameKind::Idr, Timestamp(10_000_000)),
+            Ok(DecodeOutput::NeedKeyframe)
+        ));
+
+        // 相同 SPS + 变更后 PPS2：needs_rebuild=true -> 进入 CMVideoFormatDescriptionCreateFromH264ParameterSets 重建分支。
+        let err = dec
+            .decode(&frame_pps_changed, FrameKind::Idr, Timestamp(10_000_000))
+            .expect_err("PPS 变更必须触发格式描述重建而非沿用旧参数集");
+        assert!(
+            matches!(err, Error::Decoder(ref msg) if msg.contains("CMVideoFormatDescriptionCreateFromH264ParameterSets")),
+            "期望命中格式描述重建路径，实际 {err:?}"
+        );
+    }
 }

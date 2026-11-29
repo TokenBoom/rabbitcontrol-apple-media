@@ -67,8 +67,39 @@ struct OpenRequest {
     fps: u32,
     #[serde(default = "default_bitrate")]
     bitrate_bps: u32,
+    #[serde(default = "default_true")]
+    prefer_hardware_decode: bool,
+    #[serde(default)]
+    clipboard_enabled: bool,
+    #[serde(default = "default_audio_enabled")]
+    audio_enabled: bool,
 }
 
+impl OpenRequest {
+    fn into_ui_config(self, addr: SocketAddr) -> UiSessionConfig {
+        UiSessionConfig {
+            connect_addr: addr,
+            password: self.password,
+            watch_only: self.watch_only,
+            width: self.width,
+            height: self.height,
+            fps: self.fps,
+            bitrate_bps: self.bitrate_bps,
+            prefer_hardware: true,
+            prefer_hardware_decode: self.prefer_hardware_decode,
+            clipboard_enabled: self.clipboard_enabled,
+            audio_enabled: self.audio_enabled,
+            ..UiSessionConfig::default()
+        }
+    }
+}
+
+pub(crate) fn default_true() -> bool {
+    true
+}
+pub(crate) fn default_audio_enabled() -> bool {
+    cfg!(target_os = "ios")
+}
 fn default_width() -> u32 {
     1920
 }
@@ -133,19 +164,7 @@ pub extern "C" fn rc_session_open(json: *const c_char) -> *mut c_char {
         let addr: SocketAddr = req.connect_addr.parse().map_err(|_| {
             FfiError::invalid_input(format!("connect_addr 非法: {}", req.connect_addr))
         })?;
-        let cfg = UiSessionConfig {
-            connect_addr: addr,
-            password: req.password,
-            watch_only: req.watch_only,
-            width: req.width,
-            height: req.height,
-            fps: req.fps,
-            bitrate_bps: req.bitrate_bps,
-            prefer_hardware: true,
-            clipboard_enabled: false,
-            audio_enabled: cfg!(target_os = "ios"),
-            ..UiSessionConfig::default()
-        };
+        let cfg = req.into_ui_config(addr);
         let handle = SessionHandle::spawn(cfg);
         Ok(register_session(handle))
     })();
@@ -329,5 +348,64 @@ pub extern "C" fn rc_session_close(json: *const c_char) -> *mut c_char {
     match result {
         Ok(()) => to_c_string(r#"{"ok":true}"#.to_string()),
         Err(e) => e.into_c_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_request_defaults_preserve_ios_backward_compatibility() {
+        let req: OpenRequest =
+            serde_json::from_str(r#"{"connect_addr":"127.0.0.1:9901"}"#).expect("valid JSON");
+        let addr: SocketAddr = req.connect_addr.parse().unwrap();
+        let cfg = req.into_ui_config(addr);
+
+        assert_eq!(cfg.connect_addr, addr);
+        assert!(cfg.prefer_hardware);
+        assert!(cfg.prefer_hardware_decode);
+        assert!(!cfg.clipboard_enabled);
+        assert_eq!(cfg.audio_enabled, cfg!(target_os = "ios"));
+        assert_eq!(cfg.width, 1920);
+        assert_eq!(cfg.height, 1080);
+        assert_eq!(cfg.fps, 30);
+        assert_eq!(cfg.bitrate_bps, 8_000_000);
+    }
+
+    #[test]
+    fn open_request_respects_optional_decode_clipboard_audio_flags() {
+        let req: OpenRequest = serde_json::from_str(
+            r#"{
+                "connect_addr": "192.168.1.10:9901",
+                "watch_only": true,
+                "width": 1280,
+                "height": 720,
+                "fps": 60,
+                "bitrate_bps": 4000000,
+                "prefer_hardware_decode": false,
+                "clipboard_enabled": true,
+                "audio_enabled": true
+            }"#,
+        )
+        .expect("valid JSON");
+        let addr: SocketAddr = req.connect_addr.parse().unwrap();
+        let cfg = req.into_ui_config(addr);
+
+        assert!(cfg.prefer_hardware);
+        assert!(!cfg.prefer_hardware_decode);
+        assert!(cfg.clipboard_enabled);
+        assert!(cfg.audio_enabled);
+        assert!(cfg.watch_only);
+        assert_eq!(cfg.width, 1280);
+        assert_eq!(cfg.height, 720);
+        assert_eq!(cfg.fps, 60);
+        assert_eq!(cfg.bitrate_bps, 4_000_000);
+
+        let req_audio_off: OpenRequest =
+            serde_json::from_str(r#"{"connect_addr":"192.168.1.10:9901","audio_enabled":false}"#)
+                .expect("valid JSON");
+        let cfg_audio_off = req_audio_off.into_ui_config(addr);
+        assert!(!cfg_audio_off.audio_enabled);
     }
 }

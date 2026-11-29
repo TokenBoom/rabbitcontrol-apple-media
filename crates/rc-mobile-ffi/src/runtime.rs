@@ -512,11 +512,47 @@ struct ConnectReq {
     fps: u32,
     #[serde(default = "default_bitrate")]
     bitrate_bps: u32,
+    #[serde(default = "crate::session::default_true")]
+    prefer_hardware_decode: bool,
+    #[serde(default)]
+    clipboard_enabled: bool,
+    #[serde(default = "crate::session::default_audio_enabled")]
+    audio_enabled: bool,
     /// LAN 直连地址(调用方从局域网发现匹配得到,可选加速)。
     #[serde(default)]
     lan_direct_addr: Option<std::net::SocketAddr>,
     #[serde(default = "default_timeout")]
     timeout_sec: u64,
+}
+
+impl ConnectReq {
+    fn into_ui_config(
+        self,
+        grant: Option<rc_client_core::signal_client::ConnectGrant>,
+        encrypt_connection: bool,
+        mtls_config: Option<SessionMtlsBundle>,
+        owner_signer: Option<Arc<dyn rc_session::auth::OwnerTicketSigner>>,
+    ) -> UiSessionConfig {
+        UiSessionConfig {
+            connect_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 9901)), // grant 存在时被忽略
+            password: self.password,
+            watch_only: self.watch_only,
+            width: self.width,
+            height: self.height,
+            fps: self.fps,
+            bitrate_bps: self.bitrate_bps,
+            prefer_hardware: true,
+            prefer_hardware_decode: self.prefer_hardware_decode,
+            clipboard_enabled: self.clipboard_enabled,
+            audio_enabled: self.audio_enabled,
+            relay_grant: grant,
+            encrypt_connection,
+            mtls_config,
+            owner_signer,
+            lan_direct_addr: self.lan_direct_addr,
+            ..UiSessionConfig::default()
+        }
+    }
 }
 
 fn default_width() -> u32 {
@@ -757,24 +793,7 @@ pub extern "C" fn rc_runtime_connect(json: *const c_char) -> *mut c_char {
         });
         let is_owner = grant.is_owner_connection;
 
-        let cfg = UiSessionConfig {
-            connect_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 9901)), // grant 存在时被忽略
-            password: req.password,
-            watch_only: req.watch_only,
-            width: req.width,
-            height: req.height,
-            fps: req.fps,
-            bitrate_bps: req.bitrate_bps,
-            prefer_hardware: true,
-            clipboard_enabled: false,
-            audio_enabled: cfg!(target_os = "ios"),
-            relay_grant: Some(grant),
-            encrypt_connection: encrypt,
-            mtls_config: mtls,
-            owner_signer,
-            lan_direct_addr: req.lan_direct_addr,
-            ..UiSessionConfig::default()
-        };
+        let cfg = req.into_ui_config(Some(grant), encrypt, mtls, owner_signer);
         let handle = SessionHandle::spawn(cfg);
         let id = crate::session::register_session(handle);
         Ok((id, is_owner))
@@ -805,4 +824,69 @@ fn build_mtls_bundle(rt: &Runtime, peer_device_id: &str) -> Option<SessionMtlsBu
         expected_peer_device_id: Some(peer_device_id.to_string()),
         expected_peer_user_id: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_req_defaults_preserve_ios_backward_compatibility() {
+        let req: ConnectReq =
+            serde_json::from_str(r#"{"target_id":"123 456 789"}"#).expect("valid JSON");
+        assert_eq!(req.target_id, "123 456 789");
+        assert_eq!(req.timeout_sec, 15);
+        let cfg = req.into_ui_config(None, false, None, None);
+
+        assert!(cfg.prefer_hardware);
+        assert!(cfg.prefer_hardware_decode);
+        assert!(!cfg.clipboard_enabled);
+        assert_eq!(cfg.audio_enabled, cfg!(target_os = "ios"));
+        assert_eq!(cfg.width, 1920);
+        assert_eq!(cfg.height, 1080);
+        assert_eq!(cfg.fps, 30);
+        assert_eq!(cfg.bitrate_bps, 8_000_000);
+        assert!(cfg.lan_direct_addr.is_none());
+    }
+
+    #[test]
+    fn connect_req_respects_optional_decode_clipboard_audio_flags() {
+        let req: ConnectReq = serde_json::from_str(
+            r#"{
+                "target_id": "123456789",
+                "watch_only": true,
+                "width": 2560,
+                "height": 1440,
+                "fps": 60,
+                "bitrate_bps": 12000000,
+                "prefer_hardware_decode": false,
+                "clipboard_enabled": true,
+                "audio_enabled": true,
+                "lan_direct_addr": "192.168.1.50:9901"
+            }"#,
+        )
+        .expect("valid JSON");
+        let cfg = req.into_ui_config(None, true, None, None);
+
+        assert!(cfg.prefer_hardware);
+        assert!(!cfg.prefer_hardware_decode);
+        assert!(cfg.clipboard_enabled);
+        assert!(cfg.audio_enabled);
+        assert!(cfg.watch_only);
+        assert!(cfg.encrypt_connection);
+        assert_eq!(cfg.width, 2560);
+        assert_eq!(cfg.height, 1440);
+        assert_eq!(cfg.fps, 60);
+        assert_eq!(cfg.bitrate_bps, 12_000_000);
+        assert_eq!(
+            cfg.lan_direct_addr,
+            Some("192.168.1.50:9901".parse().unwrap())
+        );
+
+        let req_audio_off: ConnectReq =
+            serde_json::from_str(r#"{"target_id":"123456789","audio_enabled":false}"#)
+                .expect("valid JSON");
+        let cfg_audio_off = req_audio_off.into_ui_config(None, false, None, None);
+        assert!(!cfg_audio_off.audio_enabled);
+    }
 }
