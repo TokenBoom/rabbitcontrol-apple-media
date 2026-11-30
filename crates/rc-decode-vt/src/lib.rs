@@ -240,6 +240,9 @@ mod platform {
         avcc_scratch: Vec<u8>,
         /// 由 `CMBlockBufferCustomBlockSource::FreeBlock` 自动归还的 sample 缓冲池。
         avcc_pool: ffi::block_buf::AvccBufferPool,
+        /// 连续 IDR 非丢帧回调错误计数：瞬态坏包/会话重置优先通过重建会话 + `NeedKeyframe` 恢复，
+        /// 仅在连续达到上限后才上升为致命 `Error::Decoder`，避免单次瞬态异常杀死解码线程。
+        consecutive_idr_callback_failures: u32,
     }
 
     impl fmt::Debug for VtDecoder {
@@ -276,7 +279,87 @@ mod platform {
                 av1_reduced_still_header: false,
                 avcc_scratch: Vec::new(),
                 avcc_pool: ffi::block_buf::new_buffer_pool(),
+                consecutive_idr_callback_failures: 0,
             })
+        }
+
+        /// 连续 IDR 回调错误上升为致命错误的阈值。
+        const MAX_CONSECUTIVE_IDR_CALLBACK_FAILURES: u32 = 5;
+
+        /// 统一处理异步/同步路径的解码失败结果（单源真值，避免两套分支语义漂移）：
+        /// - `FrameDropped`：无论 IDR 还是 P 帧均属可恢复瞬态丢帧 → `break_chain()` + `Ok(NeedKeyframe)`；
+        /// - `Callback`：P 帧直接 `NeedKeyframe`；IDR 前 N-1 次重置会话并 `NeedKeyframe`，连续失败达上限才上抛致命错；
+        /// - `Timeout`：硬件看门狗/同步等待真超时 → `break_chain()` + `Err(Error::Timeout)`；
+        /// - `Failed`：装帧/提交失败 → `break_chain()` + `Err(Error::Decoder)`。
+        pub(crate) fn handle_decode_failure(
+            &mut self,
+            failure: ffi::DecodeFailure,
+            content_is_idr: bool,
+            from_drained: bool,
+            started: Instant,
+            completed_at: Instant,
+        ) -> Result<DecodeOutput> {
+            let elapsed = completed_at.saturating_duration_since(started);
+            match failure {
+                ffi::DecodeFailure::Timeout => {
+                    if !from_drained {
+                        self.gate.break_chain();
+                        // 250ms 硬件看门狗超时：主动销毁可能卡死的解码会话，等待下一张带参数集 IDR 有界重建。
+                        self.session = None;
+                        self.session_params = None;
+                    }
+                    self.advance_clock_span(started, completed_at);
+                    Err(Error::Timeout(elapsed))
+                }
+                ffi::DecodeFailure::FrameDropped(_) => {
+                    if !from_drained {
+                        self.gate.break_chain();
+                    }
+                    self.advance_clock_span(started, completed_at);
+                    Ok(DecodeOutput::NeedKeyframe)
+                }
+                ffi::DecodeFailure::Callback(msg) => {
+                    if !from_drained {
+                        self.gate.break_chain();
+                    }
+                    self.advance_clock_span(started, completed_at);
+                    if !content_is_idr || from_drained {
+                        return Ok(DecodeOutput::NeedKeyframe);
+                    }
+                    self.consecutive_idr_callback_failures =
+                        self.consecutive_idr_callback_failures.saturating_add(1);
+                    if self.consecutive_idr_callback_failures
+                        < Self::MAX_CONSECUTIVE_IDR_CALLBACK_FAILURES
+                    {
+                        // 瞬态 IDR 回调错误：主动丢弃可能卡死的会话，等待下一张带参数集的 IDR 原地重建。
+                        self.session = None;
+                        self.session_params = None;
+                        Ok(DecodeOutput::NeedKeyframe)
+                    } else {
+                        Err(Error::Decoder(msg))
+                    }
+                }
+                ffi::DecodeFailure::Failed(msg) => {
+                    if !from_drained {
+                        self.gate.break_chain();
+                    }
+                    Err(Error::Decoder(msg))
+                }
+            }
+        }
+
+        /// 判断异步回调成功但已超预算的帧是否应跳过呈现（DPB 已由硬件正常更新，绝不断链）。
+        ///
+        /// 安全红线：
+        /// - 绝不跳过**恢复 IDR**（`content_is_idr == true`），避免首帧/断链恢复后用户长时间黑屏；
+        /// - 绝不跳过**末帧**（`has_newer_in_flight == false`），仅当解码队列中已有更新帧等待呈现时才跳过过期 P 帧。
+        pub(crate) fn should_skip_late_async_present(
+            elapsed: Duration,
+            budget: Duration,
+            content_is_idr: bool,
+            has_newer_in_flight: bool,
+        ) -> bool {
+            !content_is_idr && has_newer_in_flight && !budget.is_zero() && elapsed > budget
         }
 
         /// 已提交给 VideoToolbox 的帧数（测试断言「进一出一」用）。
@@ -387,12 +470,16 @@ mod platform {
                         &mut self.avcc_scratch,
                         ffi::block_buf::take_scratch_buffer(&self.avcc_pool),
                     );
+                    let max_budget_us = if content_is_idr { 100_000 } else { 25_000 };
+                    let raw_budget_us = deadline_ts.0.saturating_sub(self.clock_us).max(1);
+                    let budget = Duration::from_micros(u64::from(raw_budget_us.min(max_budget_us)));
                     if let Err(e) = session.submit_decode_frame(
                         owned_avcc,
                         &self.avcc_pool,
                         submit_id,
                         token,
                         content_is_idr,
+                        budget,
                     ) {
                         // D4：提交失败导致该帧丢失，立即打断参考链并请求关键帧。
                         self.gate.break_chain();
@@ -431,9 +518,24 @@ mod platform {
                         }
                     } else if item.content_is_idr {
                         self.gate.mark_idr_decoded();
+                        self.consecutive_idr_callback_failures = 0;
                     } else if !self.gate.is_ok() {
                         // D4：当前会话前序在途帧已打断参考链，丢弃本在途 P 帧防花屏。
                         return Ok(Some((item.token, Ok(DecodeOutput::NeedKeyframe))));
+                    }
+                    // 异步预算生效：硬件已完成解码并健康更新 DPB；仅在非 IDR 且后方已有更新在途帧时
+                    // 跳过过期呈现（绝不跳过恢复 IDR 或静止前最后一帧），不伤参考链、不触发多余 IDR。
+                    let has_newer_in_flight = self.in_flight_count() > 0;
+                    if !from_drained
+                        && Self::should_skip_late_async_present(
+                            elapsed,
+                            item.budget,
+                            item.content_is_idr,
+                            has_newer_in_flight,
+                        )
+                    {
+                        drop(out);
+                        return Ok(Some((item.token, Ok(DecodeOutput::Nothing))));
                     }
                     let ptr = out.as_ptr();
                     let width = out.width;
@@ -449,25 +551,15 @@ mod platform {
                         })),
                     )))
                 }
-                Err(ffi::DecodeFailure::Timeout) => {
-                    if !from_drained {
-                        self.gate.break_chain();
-                    }
-                    self.advance_clock_span(item.started, item.completed_at);
-                    Ok(Some((item.token, Err(Error::Timeout(elapsed)))))
-                }
-                Err(ffi::DecodeFailure::Callback(_)) if !item.content_is_idr => {
-                    if !from_drained {
-                        self.gate.break_chain();
-                    }
-                    self.advance_clock_span(item.started, item.completed_at);
-                    Ok(Some((item.token, Ok(DecodeOutput::NeedKeyframe))))
-                }
-                Err(e) => {
-                    if !from_drained {
-                        self.gate.break_chain();
-                    }
-                    Ok(Some((item.token, Err(Error::Decoder(e.to_string())))))
+                Err(failure) => {
+                    let res = self.handle_decode_failure(
+                        failure,
+                        item.content_is_idr,
+                        from_drained,
+                        item.started,
+                        item.completed_at,
+                    );
+                    Ok(Some((item.token, res)))
                 }
             }
         }
@@ -508,6 +600,7 @@ mod platform {
                     let done_ts = self.advance_clock_span(started, Instant::now());
                     if content_is_idr {
                         self.gate.mark_idr_decoded();
+                        self.consecutive_idr_callback_failures = 0;
                     }
                     let ptr = out.as_ptr();
                     let width = out.width;
@@ -520,22 +613,13 @@ mod platform {
                         height,
                     }))
                 }
-                Err(ffi::DecodeFailure::Timeout) => {
-                    self.gate.break_chain();
-                    let now = Instant::now();
-                    let elapsed = now.saturating_duration_since(started);
-                    self.advance_clock_span(started, now);
-                    Err(Error::Timeout(elapsed))
-                }
-                Err(ffi::DecodeFailure::Callback(_)) if !content_is_idr => {
-                    self.gate.break_chain();
-                    self.advance_clock_span(started, Instant::now());
-                    Ok(DecodeOutput::NeedKeyframe)
-                }
-                Err(e) => {
-                    self.gate.break_chain();
-                    Err(Error::Decoder(e.to_string()))
-                }
+                Err(failure) => self.handle_decode_failure(
+                    failure,
+                    content_is_idr,
+                    false,
+                    started,
+                    Instant::now(),
+                ),
             }
         }
 

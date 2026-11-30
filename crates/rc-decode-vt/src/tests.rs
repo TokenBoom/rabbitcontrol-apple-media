@@ -392,4 +392,144 @@ mod gates_no_gpu {
             "期望命中格式描述重建路径，实际 {err:?}"
         );
     }
+
+    #[test]
+    fn idr_frame_dropped_flag_returns_recoverable_need_keyframe_not_fatal() {
+        // 审计 P0-2 反例：有效 HEVC IDR 触发 VideoToolbox kVTDecodeInfo_FrameDropped 回调。
+        // 修复前：忽略 info_flags，把 IDR 丢帧判为致命 Error::Decoder 杀死解码线程。
+        // 修复后：明确归类为 DecodeFailure::FrameDropped，返回 Ok(DecodeOutput::NeedKeyframe)
+        // 并置位 needs_keyframe()，绝不返回 fatal Err。
+        let failure = crate::ffi::classify_callback_status(
+            1,
+            0,
+            crate::ffi::K_VT_DECODE_INFO_FRAME_DROPPED,
+            false,
+        )
+        .expect_err("FrameDropped 必须归类为失败");
+        assert!(matches!(
+            failure,
+            crate::ffi::DecodeFailure::FrameDropped(_)
+        ));
+
+        let mut dec = VtDecoder::new(VtDecoderConfig {
+            codec: Codec::Hevc,
+            ..VtDecoderConfig::default()
+        })
+        .expect("HEVC 配置合法");
+        let now = std::time::Instant::now();
+        let res = dec.handle_decode_failure(
+            failure,
+            true, // IDR 帧
+            false,
+            now,
+            now + std::time::Duration::from_millis(2),
+        );
+        assert!(
+            matches!(res, Ok(DecodeOutput::NeedKeyframe)),
+            "IDR 触发 FrameDropped 必须返回可恢复 NeedKeyframe 而非致命错，实际 {res:?}"
+        );
+        assert!(dec.needs_keyframe(), "丢弃 IDR 后必须继续请求新关键帧");
+    }
+
+    #[test]
+    fn transient_idr_callback_error_recovers_before_persistent_fatal_threshold() {
+        // 瞬态 IDR 回调错（如单帧损坏/会话失效）前 4 次应返回可恢复 NeedKeyframe 供重建，
+        // 仅在连续 5 次失败后才上升为致命 Error::Decoder。
+        let mut dec = VtDecoder::new(VtDecoderConfig {
+            codec: Codec::Hevc,
+            ..VtDecoderConfig::default()
+        })
+        .expect("HEVC 配置合法");
+        let now = std::time::Instant::now();
+        for attempt in 1..5u32 {
+            let f = crate::ffi::classify_callback_status(u64::from(attempt), -12909, 0, false)
+                .unwrap_err();
+            let res = dec.handle_decode_failure(
+                f,
+                true,
+                false,
+                now,
+                now + std::time::Duration::from_millis(1),
+            );
+            assert!(
+                matches!(res, Ok(DecodeOutput::NeedKeyframe)),
+                "第 {attempt} 次瞬态 IDR 回调错应走可恢复 NeedKeyframe，实际 {res:?}"
+            );
+            assert!(dec.needs_keyframe());
+        }
+        let f5 = crate::ffi::classify_callback_status(5, -12909, 0, false).unwrap_err();
+        let err = dec
+            .handle_decode_failure(
+                f5,
+                true,
+                false,
+                now,
+                now + std::time::Duration::from_millis(1),
+            )
+            .expect_err("连续 5 次 IDR 回调错必须上升为致命错误");
+        assert!(err.is_fatal());
+    }
+
+    #[test]
+    fn async_decode_budget_skips_late_present_without_breaking_dpb() {
+        // 仅在“非 IDR 且后方已有更新在途帧”时跳过超时 P 帧呈现，绝不跳过恢复 IDR 或静止前末帧。
+        assert!(VtDecoder::should_skip_late_async_present(
+            std::time::Duration::from_millis(40),
+            std::time::Duration::from_millis(10),
+            false,
+            true,
+        ));
+        assert!(
+            !VtDecoder::should_skip_late_async_present(
+                std::time::Duration::from_millis(40),
+                std::time::Duration::from_millis(10),
+                true,
+                true,
+            ),
+            "恢复 IDR 即使超时也必须上屏，绝不跳过"
+        );
+        assert!(
+            !VtDecoder::should_skip_late_async_present(
+                std::time::Duration::from_millis(40),
+                std::time::Duration::from_millis(10),
+                false,
+                false,
+            ),
+            "队列中无更新帧（末帧）时绝不跳过呈现，避免停留在旧画面"
+        );
+        assert!(!VtDecoder::should_skip_late_async_present(
+            std::time::Duration::from_millis(2),
+            std::time::Duration::from_millis(10),
+            false,
+            true,
+        ));
+        assert!(!VtDecoder::should_skip_late_async_present(
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(10),
+            false,
+            true,
+        ));
+    }
+
+    #[test]
+    fn decode_watchdog_timeout_invalidates_session_for_bounded_rebuild() {
+        let mut dec = VtDecoder::new(VtDecoderConfig {
+            codec: Codec::Hevc,
+            ..VtDecoderConfig::default()
+        })
+        .expect("HEVC 配置合法");
+        dec.set_test_session_params(vec![1, 2, 3]);
+        let now = std::time::Instant::now();
+        let err = dec
+            .handle_decode_failure(
+                crate::ffi::DecodeFailure::Timeout,
+                false,
+                false,
+                now,
+                now + std::time::Duration::from_millis(250),
+            )
+            .expect_err("看门狗超时应返回非致命 Error::Timeout");
+        assert!(!err.is_fatal(), "超时应为可恢复非致命错误");
+        assert!(dec.needs_keyframe(), "超时后必须置位断链以索取新 IDR");
+    }
 }

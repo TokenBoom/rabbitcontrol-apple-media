@@ -69,8 +69,14 @@ const K_VT_PROPERTY_NOT_SUPPORTED_ERR: OSStatus = -12900;
 const K_VT_DECODE_FRAME_ENABLE_ASYNC: u32 = 1 << 0;
 /// `kVTDecodeInfo_Asynchronous`（VTErrors.h：`1 << 0`）。
 const K_VT_DECODE_INFO_ASYNCHRONOUS: u32 = 1 << 0;
+/// `kVTDecodeInfo_FrameDropped`（VTErrors.h：`1 << 1`）：VT 主动丢弃本帧未解码输出。
+pub(crate) const K_VT_DECODE_INFO_FRAME_DROPPED: u32 = 1 << 1;
 /// 异步流水线解码最大在途帧数（严格遵守铁律 1：≤ 2）。
 pub(crate) const MAX_PIPELINED_IN_FLIGHT: usize = 2;
+/// 异步流水线已提交帧防硬件/XPC 挂死的看门狗超时下限（250 ms）。
+/// 常规帧预算（如 6 ms / 10 ms）用于软跳过过期渲染而不破坏 DPB 参考链；
+/// 仅当硬件回调超过看门狗仍未返回时才判定真挂死并断链恢复。
+pub(crate) const PIPELINED_DECODE_WATCHDOG: Duration = Duration::from_millis(250);
 
 /// `kCMTimeInvalid`：flags 为空（不含 Valid）即非数值时间。
 const CMTIME_INVALID: CMTime = CMTime {
@@ -222,6 +228,8 @@ pub(crate) fn is_hardware_av1_decode_supported() -> bool {
 struct CallbackPayload {
     /// 回调携带的 OSStatus（0 = 成功）。
     status: OSStatus,
+    /// 回调携带的 `VTDecodeInfoFlags`（含 `kVTDecodeInfo_FrameDropped`）。
+    info_flags: u32,
     /// 输出帧（回调里 retain +1 的自有引用）；成功但无输出帧时为 None。
     buffer: Option<CFRetained<CVPixelBuffer>>,
     /// 回调触发时刻（用于非重叠解码耗时统计，排除调用方渲染/VSync 排队时间）。
@@ -258,7 +266,7 @@ unsafe extern "C" fn vt_decode_callback(
     decompression_output_refcon: *mut c_void,
     source_frame_refcon: *mut c_void,
     status: OSStatus,
-    _info_flags: u32,
+    info_flags: u32,
     image_buffer: *mut CVPixelBuffer,
     _presentation_time_stamp: CMTime,
     _presentation_duration: CMTime,
@@ -274,6 +282,7 @@ unsafe extern "C" fn vt_decode_callback(
     let buffer = NonNull::new(image_buffer).map(|buf| unsafe { CFRetained::retain(buf) });
     let payload = CallbackPayload {
         status,
+        info_flags,
         buffer,
         completed_at: Instant::now(),
     };
@@ -317,11 +326,14 @@ impl OwnedDecodeOutput {
     }
 }
 
-/// 解码失败原因（lib.rs 映射到 rc_types::Error）。
+/// 解码失败原因（lib.rs 映射到 rc_types::Error / DecodeOutput）。
 pub(crate) enum DecodeFailure {
-    /// 提交后等到预算尽头回调仍未到达（E 系超时语义的解码侧对应）。
+    /// 提交后等到预算/看门狗尽头回调仍未到达（E 系超时语义的解码侧对应）。
     Timeout,
-    /// 回调携带错误状态，或成功但没有交出输出帧（参考链/码流问题）。
+    /// VideoToolbox 显式标记 `kVTDecodeInfo_FrameDropped` 或 `status == 0` 且无输出帧：
+    /// 属于可恢复的瞬态丢帧（无论 IDR 还是 P 帧都应请求新关键帧，绝不杀死解码线程）。
+    FrameDropped(String),
+    /// 回调携带非零 OSStatus 错误（参考链/码流/瞬态会话异常）。
     Callback(String),
     /// 提交或装帧失败（会话/样本层面）。
     Failed(String),
@@ -331,10 +343,36 @@ impl fmt::Display for DecodeFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             DecodeFailure::Timeout => write!(f, "等待解码输出超时（回调未到达）"),
+            DecodeFailure::FrameDropped(msg) => write!(f, "{msg}"),
             DecodeFailure::Callback(msg) => write!(f, "{msg}"),
             DecodeFailure::Failed(msg) => write!(f, "{msg}"),
         }
     }
+}
+
+/// 纯函数分类 VT 解码回调状态（优先识别 Apple `kVTDecodeInfo_FrameDropped` 标志）。
+pub(crate) fn classify_callback_status(
+    frame_id: u64,
+    status: OSStatus,
+    info_flags: u32,
+    has_buffer: bool,
+) -> Result<(), DecodeFailure> {
+    if (info_flags & K_VT_DECODE_INFO_FRAME_DROPPED) != 0 {
+        return Err(DecodeFailure::FrameDropped(format!(
+            "VideoToolbox 主动丢弃解码帧（kVTDecodeInfo_FrameDropped，status={status}，帧 {frame_id}）"
+        )));
+    }
+    if status != 0 {
+        return Err(DecodeFailure::Callback(format!(
+            "解码回调携带错误状态: OSStatus {status}（帧 {frame_id}）"
+        )));
+    }
+    if !has_buffer {
+        return Err(DecodeFailure::FrameDropped(format!(
+            "解码回调成功但未交出输出帧（帧 {frame_id}）"
+        )));
+    }
+    Ok(())
 }
 
 /// 异步流水线最大在途帧数（铁律 1：≤ 2）。
@@ -346,6 +384,10 @@ pub(crate) struct InFlightDecode {
     pub token: u64,
     pub content_is_idr: bool,
     pub started: Instant,
+    /// 调用方期望的单帧呈现预算（超过后跳过呈现但保留 DPB 完整性）。
+    pub budget: Duration,
+    /// 防硬件/XPC 回调永久挂死的看门狗截止时刻（`started + max(budget, 250ms)`）。
+    pub watchdog_deadline: Instant,
 }
 
 /// 异步流水线单帧回收结果。
@@ -354,6 +396,7 @@ pub(crate) struct PipelinedDecodeOutput {
     pub content_is_idr: bool,
     pub started: Instant,
     pub completed_at: Instant,
+    pub budget: Duration,
     pub result: Result<OwnedDecodeOutput, DecodeFailure>,
 }
 
@@ -753,23 +796,17 @@ impl DecompressionSession {
         payload: CallbackPayload,
     ) -> (Result<OwnedDecodeOutput, DecodeFailure>, Instant) {
         let completed_at = payload.completed_at;
-        if payload.status != 0 {
-            return (
-                Err(DecodeFailure::Callback(format!(
-                    "解码回调携带错误状态: OSStatus {}（帧 {}）",
-                    payload.status, frame_id
-                ))),
-                completed_at,
-            );
+        if let Err(failure) = classify_callback_status(
+            frame_id,
+            payload.status,
+            payload.info_flags,
+            payload.buffer.is_some(),
+        ) {
+            return (Err(failure), completed_at);
         }
-        let Some(buffer) = payload.buffer else {
-            return (
-                Err(DecodeFailure::Callback(format!(
-                    "解码回调成功但没有交出输出帧（帧 {frame_id}，码流可能损坏）"
-                ))),
-                completed_at,
-            );
-        };
+        let buffer = payload
+            .buffer
+            .expect("classify_callback_status verified buffer");
         let width = CVPixelBufferGetWidth(&buffer) as u32;
         let height = CVPixelBufferGetHeight(&buffer) as u32;
         (
@@ -831,6 +868,7 @@ impl DecompressionSession {
                 content_is_idr: meta.content_is_idr,
                 started: meta.started,
                 completed_at,
+                budget: meta.budget,
                 result,
             });
         }
@@ -957,6 +995,7 @@ impl DecompressionSession {
         submit_id: u64,
         token: u64,
         content_is_idr: bool,
+        budget: Duration,
     ) -> Result<(), DecodeFailure> {
         if self.in_flight.len() >= MAX_PIPELINED_IN_FLIGHT {
             return Err(DecodeFailure::Failed(format!(
@@ -971,6 +1010,10 @@ impl DecompressionSession {
         let refcon_id = submit_id.max(1);
         let sample = self.build_sample_buffer(avcc, pool, refcon_id)?;
         let started = Instant::now();
+        let watchdog_wait = budget.max(PIPELINED_DECODE_WATCHDOG);
+        let watchdog_deadline = started
+            .checked_add(watchdog_wait)
+            .unwrap_or_else(|| started + Duration::from_secs(1));
         let mut info_flags: u32 = 0;
         // SAFETY: 会话与 sample 有效；CMBlockBuffer 通过 CustomBlockSource 拥有该帧独立 Vec 缓冲
         //（释放时自动归还回收池）；refcon_id 为非零帧号（回调只按整数读取，不解引用）。
@@ -994,33 +1037,56 @@ impl DecompressionSession {
             token,
             content_is_idr,
             started,
+            budget,
+            watchdog_deadline,
         });
         Ok(())
     }
 
-    /// 按 FIFO 提交顺序回收下一帧异步解码结果；超时无就绪返回 `None`。
+    /// 按 FIFO 提交顺序回收下一帧异步解码结果；超时无就绪返回 `None`；
+    /// 若队首帧超过硬件看门狗 [`PIPELINED_DECODE_WATCHDOG`] 仍未回调，则主动弹出并返回 `DecodeFailure::Timeout`。
     pub(crate) fn recv_decoded_frame(
         &mut self,
         timeout: Duration,
     ) -> Option<PipelinedDecodeOutput> {
-        let front_id = self.in_flight.front()?.submit_id;
-        let deadline = if timeout.is_zero() {
-            Instant::now()
-        } else {
-            Instant::now()
-                .checked_add(timeout)
-                .unwrap_or_else(|| Instant::now() + Duration::from_secs(1))
+        let (front_id, front_watchdog) = {
+            let front = self.in_flight.front()?;
+            (front.submit_id, front.watchdog_deadline)
         };
-        let payload = self.cb_ctx.mailbox.take(front_id, deadline)?;
-        let meta = self.in_flight.pop_front()?;
-        let (result, completed_at) = Self::finish_payload(meta.submit_id, payload);
-        Some(PipelinedDecodeOutput {
-            token: meta.token,
-            content_is_idr: meta.content_is_idr,
-            started: meta.started,
-            completed_at,
-            result,
-        })
+        let now = Instant::now();
+        let wait_deadline = if timeout.is_zero() {
+            now
+        } else {
+            now.checked_add(timeout)
+                .unwrap_or_else(|| now + Duration::from_secs(1))
+                .min(front_watchdog)
+        };
+        if let Some(payload) = self.cb_ctx.mailbox.take(front_id, wait_deadline) {
+            let meta = self.in_flight.pop_front()?;
+            let (result, completed_at) = Self::finish_payload(meta.submit_id, payload);
+            return Some(PipelinedDecodeOutput {
+                token: meta.token,
+                content_is_idr: meta.content_is_idr,
+                started: meta.started,
+                completed_at,
+                budget: meta.budget,
+                result,
+            });
+        }
+        let after = Instant::now();
+        if after >= front_watchdog {
+            let meta = self.in_flight.pop_front()?;
+            self.mailbox_dirty = true;
+            return Some(PipelinedDecodeOutput {
+                token: meta.token,
+                content_is_idr: meta.content_is_idr,
+                started: meta.started,
+                completed_at: after,
+                budget: meta.budget,
+                result: Err(DecodeFailure::Timeout),
+            });
+        }
+        None
     }
 }
 
