@@ -135,6 +135,19 @@ char *rc_apple_media_frame_take(void);
 /// 释放帧(仅限 rc_apple_media_frame_take / rc_apple_media_frame_take_raw 取走的 ptr,每帧一次)。
 void rc_apple_media_frame_release(uint64_t ptr);
 
+// ── 网络接口发现（iOS / macOS 宿主独立适配，可在 rc_apple_media_init 前调用）──
+
+/// 推送宿主侧采集的活跃非回环网络接口快照 JSON 数组，供核心层四层网卡分类与 P2P 物理旁路使用。
+///
+/// 字段（camelCase）：`name` / `index?`（非零 ifIndex）/ `ipv4s?` / `globalIpv6s?` /
+/// `kindHint?`（`"physical"` | `"overlay_vpn"` | `"proxy_fake_tun"` | `"container_bridge"`）。
+/// 建议在应用启动与 `NWPathMonitor` 网络变化回调时推送；返回 `1` 成功、`0` 参数非法。
+/// 若未调用或已清除，自动回退 `apple-media` 内置 POSIX `getifaddrs` + `if_nametoindex` 实时枚举。
+int32_t rc_net_iface_set_snapshot_json(const char *json);
+
+/// 清除宿主侧推送的网络接口快照，恢复内置 `getifaddrs` 实时枚举。
+void rc_net_iface_clear_snapshot(void);
+
 // ── 出站网络代理（进程级全局配置，可在 rc_runtime_init 前调用）──
 
 /// 更新进程级活跃出站代理配置（ProxyConfig JSON，camelCase 字段：

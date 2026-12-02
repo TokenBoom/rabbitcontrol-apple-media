@@ -24,9 +24,12 @@ use rc_types::{Error, Result, Timestamp};
 
 #[cfg(any(target_os = "ios", test))]
 mod clipboard;
+pub mod net_iface;
 #[cfg(any(target_os = "ios", test))]
 mod playback;
 mod proxy;
+
+pub use net_iface::{rc_net_iface_clear_snapshot, rc_net_iface_set_snapshot_json};
 
 #[cfg(target_os = "ios")]
 struct PlaybackProvider;
@@ -335,6 +338,7 @@ pub extern "C" fn rc_apple_media_init() -> i32 {
         rc_audio::register_audio_provider(Arc::new(PlaybackProvider));
         clipboard::register();
     }
+    let _ = net_iface::register_apple_interface_discoverer();
     let hooks_ok = rc_client_core::platform::register_platform_hooks(Arc::new(AppleMediaHooks));
     #[cfg(not(test))]
     let _ = rc_client_core::codec_selector::trigger_default_hardware_caps_probe();
