@@ -139,9 +139,12 @@ void rc_apple_media_frame_release(uint64_t ptr);
 
 /// 推送宿主侧采集的活跃非回环网络接口快照 JSON 数组，供核心层四层网卡分类与 P2P 物理旁路使用。
 ///
-/// 字段（camelCase）：`name` / `index?`（非零 ifIndex）/ `ipv4s?` / `globalIpv6s?` /
+/// 字段（camelCase）：`name` / `index?`（非零 ifIndex）/ `ipv4s?`（允许缺省或 `null`）/
+/// `globalIpv6s?`（允许缺省或 `null`）/
 /// `kindHint?`（`"physical"` | `"overlay_vpn"` | `"proxy_fake_tun"` | `"container_bridge"`）。
 /// 建议在应用启动与 `NWPathMonitor` 网络变化回调时推送；返回 `1` 成功、`0` 参数非法。
+/// 若条目仅提供 `name`/`index`/`kindHint` 而未填写 IP，`apple-media` 会自动通过实时 `getifaddrs`
+/// 按接口名/索引补全活跃单播地址；显式推送 `"[]"` 表示离线空覆盖直至调用 `rc_net_iface_clear_snapshot`。
 /// 若未调用或已清除，自动回退 `apple-media` 内置 POSIX `getifaddrs` + `if_nametoindex` 实时枚举。
 int32_t rc_net_iface_set_snapshot_json(const char *json);
 
