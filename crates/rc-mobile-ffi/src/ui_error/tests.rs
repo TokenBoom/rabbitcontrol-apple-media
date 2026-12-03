@@ -514,6 +514,10 @@ fn session_command_and_display_config_support_av1() {
         supported_codecs: vec!["av1".to_string(), "hevc".to_string(), "h264".to_string()],
         client_supports_hevc: true,
         advisory: HighRefreshAdvisory::default(),
+        adaptive_reason: None,
+        requested_width: None,
+        requested_height: None,
+        requested_fps: None,
     };
     let normalized = normalize_session_update_for_ios(cfg_update);
     let cfg_json = serde_json::to_value(&normalized).unwrap();
