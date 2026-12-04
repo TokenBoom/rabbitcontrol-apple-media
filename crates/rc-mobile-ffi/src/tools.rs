@@ -22,6 +22,8 @@ fn classify_tool_error(op: &ToolOp, perms: ToolPermissions, msg: String) -> FfiE
     }
     match op {
         ToolOp::FileListRemote { .. }
+        | ToolOp::FileRenameRemote { .. }
+        | ToolOp::FileDeleteRemote { .. }
         | ToolOp::FileMkdir { .. }
         | ToolOp::FileUpload { .. }
         | ToolOp::FileDownload { .. } => {
@@ -36,14 +38,16 @@ fn classify_tool_error(op: &ToolOp, perms: ToolPermissions, msg: String) -> FfiE
                 FfiError::resolved(codes::TOOL_FILE_TRANSFER_FAILED, msg)
             }
         }
-        ToolOp::FileCancel { .. } | ToolOp::FileClearFinished => {
-            FfiError::resolved(codes::TOOL_FILE_TRANSFER_FAILED, msg)
-        }
+        ToolOp::FileCancel { .. }
+        | ToolOp::FileRemoveTransfer { .. }
+        | ToolOp::FileClearFinished => FfiError::resolved(codes::TOOL_FILE_TRANSFER_FAILED, msg),
         ToolOp::TerminalOpen { .. }
         | ToolOp::TerminalList
         | ToolOp::TerminalAttach { .. }
         | ToolOp::TerminalDetach { .. }
         | ToolOp::TerminalInput { .. }
+        | ToolOp::TerminalRename { .. }
+        | ToolOp::TerminalUnlock { .. }
         | ToolOp::TerminalResize { .. }
         | ToolOp::TerminalClose { .. } => {
             if !perms.allow_terminal || msg.contains("禁用工具") {
@@ -100,12 +104,29 @@ enum ToolOp {
         id: u64,
     },
     FileClearFinished,
+    FileRemoveTransfer {
+        id: u64,
+    },
+    FileRenameRemote {
+        path: String,
+        new_name: String,
+    },
+    FileDeleteRemote {
+        path: String,
+    },
     // ── 终端 ──
     TerminalOpen {
         cols: u16,
         rows: u16,
     },
     TerminalList,
+    TerminalRename {
+        term_id: u32,
+        name: String,
+    },
+    TerminalUnlock {
+        password: String,
+    },
     TerminalAttach {
         term_id: u32,
         cols: u16,
@@ -159,12 +180,24 @@ pub extern "C" fn rc_tools_call(session_id: u64, json: *const c_char) -> *mut c_
         };
         let op: ToolOp = serde_json::from_str(s)
             .map_err(|e| FfiError::invalid_json(format!("参数解析: {e}")))?;
-        let (tools, perms) =
-            crate::session::with_session(session_id, |h| (h.tools(), h.tool_permissions()))
-                .ok_or_else(FfiError::session_not_found)?;
+        let (tools, perms) = crate::session::with_control_session(session_id, |h| {
+            (h.tools(), h.tool_permissions())
+        })?;
         let exec: Result<serde_json::Value, String> = (|| match &op {
             ToolOp::FileListRemote { path } => {
                 tools.file_list_remote(path.clone())?;
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            ToolOp::FileRemoveTransfer { id } => {
+                tools.file_remove_transfer(*id)?;
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            ToolOp::FileRenameRemote { path, new_name } => {
+                tools.file_rename_remote(path.clone(), new_name.clone())?;
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            ToolOp::FileDeleteRemote { path } => {
+                tools.file_delete_remote(path.clone())?;
                 Ok(serde_json::json!({ "ok": true }))
             }
             ToolOp::FileMkdir { parent, name } => {
@@ -196,6 +229,17 @@ pub extern "C" fn rc_tools_call(session_id: u64, json: *const c_char) -> *mut c_
             ToolOp::TerminalOpen { cols, rows } => {
                 let id = tools.terminal_open(*cols, *rows)?;
                 Ok(serde_json::json!({ "ok": true, "term_id": id }))
+            }
+            ToolOp::TerminalUnlock { password } => {
+                crate::session::with_session(session_id, |h| {
+                    h.submit_terminal_unlock(password.clone(), None)
+                })
+                .ok_or_else(|| "请先建立远控会话".to_owned())??;
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            ToolOp::TerminalRename { term_id, name } => {
+                tools.terminal_rename(*term_id, name)?;
+                Ok(serde_json::json!({ "ok": true }))
             }
             ToolOp::TerminalList => {
                 tools.terminal_list()?;

@@ -47,7 +47,7 @@ impl rc_audio::AudioBackendProvider for PlaybackProvider {
         rate: u32,
         channels: u8,
     ) -> std::result::Result<Box<dyn rc_audio::AudioPlayer>, String> {
-        Ok(Box::new(playback::AppleAudioPlayer::new(rate, channels)?))
+        Ok(Box::new(playback::SessionAudioOutput::new(rate, channels)?))
     }
 }
 
@@ -311,19 +311,30 @@ static FRAMES_CVPB: AtomicU64 = AtomicU64::new(0);
 static FRAMES_CPU: AtomicU64 = AtomicU64::new(0);
 static FRAMES_TAKEN: AtomicU64 = AtomicU64::new(0);
 
+/// Signal a change to the iOS audio session. Replacement happens on the playback thread.
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn rc_apple_audio_output_set_active(active: bool) {
+    playback::set_output_active(active);
+}
+
 /// 帧链路诊断计数:`{"presented_cvpb":n,"presented_cpu":n,"taken":n}`。
 /// presented_cvpb=0 且 presented_cpu>0 → 解码走了软件兜底(CPU 帧被吞,黑屏根因);
 /// 两者皆 0 → 网络/会话侧无帧到达。
 #[no_mangle]
 pub extern "C" fn rc_apple_media_stats() -> *mut c_char {
-    to_c_string(
-        serde_json::json!({
-            "presented_cvpb": FRAMES_CVPB.load(Ordering::Relaxed),
-            "presented_cpu": FRAMES_CPU.load(Ordering::Relaxed),
-            "taken": FRAMES_TAKEN.load(Ordering::Relaxed),
-        })
-        .to_string(),
-    )
+    let stats = serde_json::json!({
+        "presented_cvpb": FRAMES_CVPB.load(Ordering::Relaxed),
+        "presented_cpu": FRAMES_CPU.load(Ordering::Relaxed),
+        "taken": FRAMES_TAKEN.load(Ordering::Relaxed),
+    });
+    #[cfg(target_os = "ios")]
+    let stats = {
+        let mut stats = stats;
+        stats["audio"] = playback::output_stats();
+        stats
+    };
+    to_c_string(stats.to_string())
 }
 
 /// 注册 Apple 媒体通路(幂等),返回 1 成功。打开会话前必须调用一次。

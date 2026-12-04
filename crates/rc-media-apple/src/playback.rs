@@ -15,8 +15,9 @@
 
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rc_audio::codec::FRAME_DURATION_MS;
 use rc_audio::{AudioPlayer, PcmFrame};
@@ -109,6 +110,9 @@ mod raw {
 
         pub fn AudioQueueStart(in_aq: AudioQueueRef, in_start_time: *const c_void) -> OSStatus;
 
+        #[cfg(test)]
+        pub fn AudioQueuePause(in_aq: AudioQueueRef) -> OSStatus;
+
         pub fn AudioQueueReset(in_aq: AudioQueueRef) -> OSStatus;
 
         pub fn AudioQueueStop(in_aq: AudioQueueRef, in_immediate: u8) -> OSStatus;
@@ -130,6 +134,7 @@ struct PlaybackShared {
     /// 并发不变量：只有唯一生产者（`&mut AppleAudioPlayer`）清除位 `i`，
     /// 只有 AudioQueue 回调线程（或入队失败回滚路径）置位 `i`，二者对同一槽位互斥。
     free_mask: AtomicU8,
+    completions: AtomicU64,
     /// 4 个 `AudioQueueBufferRef` 的裸地址（初始化后只读，仅用于指针比对映射索引）。
     buffer_addrs: [AtomicUsize; BUFFER_COUNT],
     /// 队列是否正在销毁或已销毁。
@@ -139,6 +144,7 @@ struct PlaybackShared {
 impl PlaybackShared {
     fn new() -> Self {
         Self {
+            completions: AtomicU64::new(0),
             free_mask: AtomicU8::new((1u8 << BUFFER_COUNT) - 1),
             buffer_addrs: [
                 AtomicUsize::new(0),
@@ -196,6 +202,8 @@ unsafe extern "C" fn audio_queue_output_callback(
         let target = in_buffer as usize;
         for (idx, addr) in shared.buffer_addrs.iter().enumerate() {
             if addr.load(Ordering::Relaxed) == target {
+                shared.completions.fetch_add(1, Ordering::Relaxed);
+                OUTPUT_RETURNS.fetch_add(1, Ordering::Relaxed);
                 shared.free_mask.fetch_or(1u8 << idx, Ordering::Release);
                 break;
             }
@@ -482,6 +490,147 @@ impl Drop for AppleAudioPlayer {
     }
 }
 
+// The iOS core keeps the AudioPlayer for the lifetime of a negotiated format.
+// Preserve that handle while replacing only the system output when it stops draining.
+const FULL_QUEUE_TIMEOUT: Duration = Duration::from_millis(650);
+const OUTPUT_RETRY_DELAY: Duration = Duration::from_millis(300);
+static OUTPUT_ENABLED: AtomicBool = AtomicBool::new(true);
+static OUTPUT_GENERATION: AtomicU64 = AtomicU64::new(0);
+static NONSILENT_FRAMES: AtomicU64 = AtomicU64::new(0);
+static OUTPUT_RETURNS: AtomicU64 = AtomicU64::new(0);
+static OUTPUT_RECOVERIES: AtomicU64 = AtomicU64::new(0);
+static OUTPUT_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+/// Invalidate existing queues on an iOS audio-session or output-route transition.
+pub(crate) fn set_output_active(active: bool) {
+    OUTPUT_ENABLED.store(active, Ordering::Release);
+    OUTPUT_GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Process-lifetime counts. Buffer return measures queue progress, independent of system volume.
+pub(crate) fn output_stats() -> serde_json::Value {
+    serde_json::json!({
+        "non_silent_frames": NONSILENT_FRAMES.load(Ordering::Relaxed),
+        "returned_buffers": OUTPUT_RETURNS.load(Ordering::Relaxed),
+        "recoveries": OUTPUT_RECOVERIES.load(Ordering::Relaxed),
+        "errors": OUTPUT_ERRORS.load(Ordering::Relaxed),
+    })
+}
+
+pub(crate) struct SessionAudioOutput {
+    format: (u32, u8),
+    queue: Option<AppleAudioPlayer>,
+    generation: u64,
+    completions: u64,
+    last_progress: Instant,
+    retry_after: Option<Instant>,
+    muted: bool,
+    stopped: bool,
+}
+
+impl SessionAudioOutput {
+    pub(crate) fn new(rate: u32, channels: u8) -> Result<Self, String> {
+        if !(MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&rate)
+            || !matches!(channels, 1 | 2)
+        {
+            return Err(format!(
+                "unsupported output format: {rate}Hz, {channels} channels"
+            ));
+        }
+        Ok(Self {
+            format: (rate, channels),
+            queue: None,
+            generation: OUTPUT_GENERATION.load(Ordering::Acquire),
+            completions: 0,
+            last_progress: Instant::now(),
+            retry_after: None,
+            muted: false,
+            stopped: false,
+        })
+    }
+
+    fn discard_queue(&mut self, now: Instant) {
+        if self.queue.take().is_some() {
+            OUTPUT_RECOVERIES.fetch_add(1, Ordering::Relaxed);
+        }
+        self.completions = 0;
+        self.last_progress = now;
+        self.retry_after = None;
+    }
+
+    fn stalled(&mut self, now: Instant) -> bool {
+        let Some(queue) = self.queue.as_ref() else {
+            return false;
+        };
+        let completed = queue.shared.completions.load(Ordering::Acquire);
+        if completed != self.completions || queue.shared.free_mask.load(Ordering::Acquire) != 0 {
+            self.completions = completed;
+            self.last_progress = now;
+        }
+        now.saturating_duration_since(self.last_progress) >= FULL_QUEUE_TIMEOUT
+    }
+}
+
+impl AudioPlayer for SessionAudioOutput {
+    fn push_frame(&mut self, frame: &PcmFrame) -> Result<(), String> {
+        if self.stopped {
+            return Err("audio output stopped".into());
+        }
+        if frame.samples.is_empty() {
+            return Ok(());
+        }
+        if (frame.sample_rate, frame.channels) != self.format {
+            return Err("audio frame format mismatch".into());
+        }
+        let now = Instant::now();
+        let generation = OUTPUT_GENERATION.load(Ordering::Acquire);
+        if generation != self.generation || self.stalled(now) {
+            self.discard_queue(now);
+            self.generation = generation;
+        }
+        if !OUTPUT_ENABLED.load(Ordering::Acquire) || self.muted {
+            return Ok(());
+        }
+        if frame.samples.iter().any(|v| v.unsigned_abs() > 16) {
+            NONSILENT_FRAMES.fetch_add(1, Ordering::Relaxed);
+        }
+        if self.retry_after.is_some_and(|deadline| now < deadline) {
+            return Ok(());
+        }
+        let result = (|| {
+            if self.queue.is_none() {
+                self.queue = Some(AppleAudioPlayer::new(self.format.0, self.format.1)?);
+                self.last_progress = now;
+                self.retry_after = None;
+            }
+            if let Some(queue) = &mut self.queue {
+                queue.push_frame(frame)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            OUTPUT_ERRORS.fetch_add(1, Ordering::Relaxed);
+            self.discard_queue(now);
+            self.retry_after = Some(now + OUTPUT_RETRY_DELAY);
+        }
+        result
+    }
+
+    fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        if let Some(queue) = &mut self.queue {
+            queue.set_muted(muted);
+        }
+    }
+    fn is_muted(&self) -> bool {
+        self.muted
+    }
+    fn stop(&mut self) {
+        self.stopped = true;
+        self.queue = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,6 +682,41 @@ mod tests {
         assert!(!player.is_muted());
         player.stop();
         assert!(player.push_frame(&silence).is_err());
+    }
+
+    #[test]
+    fn paused_queue_recovers_on_the_same_player_and_stays_muted_when_requested() {
+        let mut player = SessionAudioOutput::new(48000, 2).unwrap();
+        let frame = PcmFrame {
+            sample_rate: 48000,
+            channels: 2,
+            timestamp_us: 0,
+            samples: vec![0; 1920],
+        };
+        player.push_frame(&frame).expect("start output");
+        let initial = Arc::clone(&player.queue.as_ref().unwrap().shared);
+        let queue = player.queue.as_ref().unwrap().queue;
+        std::thread::sleep(Duration::from_millis(180));
+        // SAFETY: the test owns this live queue; pausing reproduces an interrupted output device.
+        assert_eq!(unsafe { raw::AudioQueuePause(queue) }, 0);
+        for _ in 0..100 {
+            player.push_frame(&frame).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let recovered = &player.queue.as_ref().unwrap().shared;
+        assert!(!Arc::ptr_eq(&initial, recovered));
+        assert!(recovered.completions.load(Ordering::Acquire) > 4);
+        player.set_muted(true);
+        set_output_active(false);
+        player.push_frame(&frame).unwrap();
+        assert!(player.queue.is_none());
+        set_output_active(true);
+        player.push_frame(&frame).unwrap();
+        assert!(player.queue.is_none());
+        player.set_muted(false);
+        player.push_frame(&frame).unwrap();
+        assert!(player.queue.is_some());
+        assert!(output_stats()["recoveries"].as_u64().unwrap() >= 1);
     }
 
     #[test]

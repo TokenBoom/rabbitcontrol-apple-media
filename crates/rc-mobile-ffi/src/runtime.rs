@@ -518,6 +518,14 @@ struct ConnectReq {
     clipboard_enabled: bool,
     #[serde(default = "crate::session::default_audio_enabled")]
     audio_enabled: bool,
+    #[serde(default)]
+    tools_only: bool,
+    #[serde(default)]
+    connection_mode: rc_client_core::app_prefs::ConnectionMode,
+    #[serde(default)]
+    force_relay: bool,
+    #[serde(default)]
+    encrypt_connection: Option<bool>,
     /// LAN 直连首选地址(调用方从局域网发现匹配得到,可选加速;兼容旧单地址字段)。
     #[serde(default)]
     lan_direct_addr: Option<std::net::SocketAddr>,
@@ -574,6 +582,10 @@ impl ConnectReq {
             prefer_hardware_decode: self.prefer_hardware_decode,
             clipboard_enabled: self.clipboard_enabled,
             audio_enabled: self.audio_enabled,
+            tools_only: self.tools_only,
+            connection_mode: self.connection_mode,
+            force_relay: self.force_relay
+                || self.connection_mode == rc_client_core::app_prefs::ConnectionMode::TcpRelay,
             relay_grant: grant,
             encrypt_connection,
             mtls_config,
@@ -797,19 +809,30 @@ pub extern "C" fn rc_runtime_connect(json: *const c_char) -> *mut c_char {
                 rt.external_auth,
             )
         };
-        let grant = signal
-            .request_connect(&req.target_id, Duration::from_secs(req.timeout_sec))
-            .map_err(|e| FfiError::from_signal_error(format!("连接请求: {e}"), &e))?;
+        let timeout = Duration::from_secs(req.timeout_sec);
+        let grant = if req.force_relay
+            || req.connection_mode == rc_client_core::app_prefs::ConnectionMode::TcpRelay
+        {
+            signal.request_relay(&req.target_id, timeout)
+        } else {
+            signal.request_connect_with_options(
+                &req.target_id,
+                timeout,
+                false,
+                Some(req.connection_mode.as_str()),
+            )
+        }
+        .map_err(|e| FfiError::from_signal_error(format!("连接请求: {e}"), &e))?;
 
         // mTLS 证书束(加密连接;无本地证书时降级为不加密)
         let mtls = build_mtls_bundle_parts(&auth, &cert_manager, &grant.target_id);
-        if external_auth && mtls.is_none() {
+        if (external_auth || req.encrypt_connection == Some(true)) && mtls.is_none() {
             return Err(FfiError::resolved(
                 codes::PKI_CERT_MISSING,
                 "缺少可信设备证书，已停止连接。请测试服务器连接后重新登录。",
             ));
         }
-        let encrypt = mtls.is_some();
+        let encrypt = req.encrypt_connection.unwrap_or(mtls.is_some());
 
         // 同账号免密票据签名器
         let owner_signer = grant.owner_grant.as_ref().and_then(|g| {
@@ -820,9 +843,10 @@ pub extern "C" fn rc_runtime_connect(json: *const c_char) -> *mut c_char {
         });
         let is_owner = grant.is_owner_connection;
 
-        let cfg = req.into_ui_config(Some(grant), encrypt, mtls, owner_signer);
-        let handle = SessionHandle::spawn(cfg);
-        let id = crate::session::register_session(handle);
+        let mut cfg = req.into_ui_config(Some(grant), encrypt, mtls, owner_signer);
+        cfg.signal_client = Some(signal);
+        let watch_only = cfg.watch_only;
+        let id = crate::session::register_session(SessionHandle::spawn(cfg), watch_only, is_owner);
         Ok((id, is_owner))
     })();
     match result {

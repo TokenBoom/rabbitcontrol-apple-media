@@ -28,6 +28,12 @@ pub use runtime::{
 pub use session::rc_session_tool_permissions_json;
 pub use ui_error::rc_ui_error_resolve;
 
+/// Toggle native session logging for the current process.
+#[no_mangle]
+pub extern "C" fn rc_debug_log_set_enabled(enabled: bool) {
+    rc_client_core::debug_log::set_debug_log_enabled(enabled);
+}
+
 /// 返回核心库版本字符串(调用方负责用 `rc_string_free` 释放)。
 #[no_mangle]
 pub extern "C" fn rc_core_version() -> *mut c_char {
