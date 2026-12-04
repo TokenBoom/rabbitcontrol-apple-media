@@ -521,8 +521,8 @@ struct ConnectReq {
     /// LAN 直连首选地址(调用方从局域网发现匹配得到,可选加速;兼容旧单地址字段)。
     #[serde(default)]
     lan_direct_addr: Option<std::net::SocketAddr>,
-    /// LAN 直连多地址候选(可选,与 `lan_direct_addr` 及 `PeerTable` 缓存自动合并去重)。
-    #[serde(default)]
+    /// LAN 直连多地址候选(可选,容忍 `null`,与 `lan_direct_addr` 及 `PeerTable` 缓存自动规范化合并去重)。
+    #[serde(default, deserialize_with = "crate::deserialize_null_default")]
     lan_direct_addrs: Vec<std::net::SocketAddr>,
     #[serde(default = "default_timeout")]
     timeout_sec: u64,
@@ -537,13 +537,21 @@ impl ConnectReq {
         owner_signer: Option<Arc<dyn rc_session::auth::OwnerTicketSigner>>,
     ) -> UiSessionConfig {
         let mut merged_lan_addrs = Vec::new();
-        for addr in self
+        for raw_addr in self
             .lan_direct_addr
             .into_iter()
             .chain(self.lan_direct_addrs)
             .chain(crate::lookup_discovered_lan_addrs(&self.target_id))
         {
-            if addr.port() != 0 && !merged_lan_addrs.contains(&addr) {
+            if raw_addr.port() == 0 {
+                continue;
+            }
+            let ip = raw_addr.ip().to_canonical();
+            if ip.is_unspecified() || ip.is_multicast() {
+                continue;
+            }
+            let addr = std::net::SocketAddr::new(ip, raw_addr.port());
+            if !merged_lan_addrs.contains(&addr) {
                 merged_lan_addrs.push(addr);
             }
         }
@@ -776,23 +784,32 @@ pub extern "C" fn rc_runtime_connect(json: *const c_char) -> *mut c_char {
         Err(e) => return e.into_c_string(),
     };
     let result: Result<(u64, bool), FfiError> = (|| {
-        let guard = lock_rt();
-        let rt = guard
-            .as_ref()
-            .ok_or_else(|| FfiError::runtime_not_initialized("运行时未初始化"))?;
-        let signal = {
-            let slot = rt.signal.lock().unwrap_or_else(|e| e.into_inner());
-            slot.as_ref()
-                .map(Arc::clone)
-                .ok_or_else(|| FfiError::signal_not_started("信令未启动,请先 rc_signal_start"))?
+        // 仅短持 RUNTIME 锁克隆 Arc 句柄后立即释放，严禁跨 15s 信令网络请求或嵌套持有 LAN_DISCOVERY/SESSIONS 锁。
+        let (signal, auth, cert_manager, external_auth) = {
+            let guard = lock_rt();
+            let rt = guard
+                .as_ref()
+                .ok_or_else(|| FfiError::runtime_not_initialized("运行时未初始化"))?;
+            let signal = {
+                let slot = rt.signal.lock().unwrap_or_else(|e| e.into_inner());
+                slot.as_ref().map(Arc::clone).ok_or_else(|| {
+                    FfiError::signal_not_started("信令未启动,请先 rc_signal_start")
+                })?
+            };
+            (
+                signal,
+                Arc::clone(&rt.auth),
+                Arc::clone(&rt.cert_manager),
+                rt.external_auth,
+            )
         };
         let grant = signal
             .request_connect(&req.target_id, Duration::from_secs(req.timeout_sec))
             .map_err(|e| FfiError::from_signal_error(format!("连接请求: {e}"), &e))?;
 
         // mTLS 证书束(加密连接;无本地证书时降级为不加密)
-        let mtls = build_mtls_bundle(rt, &grant.target_id);
-        if rt.external_auth && mtls.is_none() {
+        let mtls = build_mtls_bundle_parts(&auth, &cert_manager, &grant.target_id);
+        if external_auth && mtls.is_none() {
             return Err(FfiError::resolved(
                 codes::PKI_CERT_MISSING,
                 "缺少可信设备证书，已停止连接。请测试服务器连接后重新登录。",
@@ -802,7 +819,7 @@ pub extern "C" fn rc_runtime_connect(json: *const c_char) -> *mut c_char {
 
         // 同账号免密票据签名器
         let owner_signer = grant.owner_grant.as_ref().and_then(|g| {
-            rt.cert_manager
+            cert_manager
                 .create_owner_ticket_signer(g.clone())
                 .ok()
                 .map(|s| Arc::new(s) as Arc<dyn rc_session::auth::OwnerTicketSigner>)
@@ -823,15 +840,19 @@ pub extern "C" fn rc_runtime_connect(json: *const c_char) -> *mut c_char {
 }
 
 /// 按桌面端同构逻辑组装 mTLS 证书束;任一前置缺失返回 None(降级不加密)。
-fn build_mtls_bundle(rt: &Runtime, peer_device_id: &str) -> Option<SessionMtlsBundle> {
-    let cfg = rt.auth.server_config();
+fn build_mtls_bundle_parts(
+    auth: &AuthSessionManager,
+    cert_manager: &CertManager,
+    peer_device_id: &str,
+) -> Option<SessionMtlsBundle> {
+    let cfg = auth.server_config();
     let ca_cert_pem = cfg.ca_cert_pem.clone()?;
-    let sess = rt.auth.current_session()?;
-    let (cert_pem, meta) = rt.cert_manager.load_device_cert()?;
+    let sess = auth.current_session()?;
+    let (cert_pem, meta) = cert_manager.load_device_cert()?;
     if !meta.user_id.eq_ignore_ascii_case(sess.user_id.trim()) {
         return None;
     }
-    let key_pem = rt.cert_manager.tls_key_pem().ok()?;
+    let key_pem = cert_manager.tls_key_pem().ok()?;
     Some(SessionMtlsBundle {
         ca_cert_pem,
         cert_pem,
@@ -848,8 +869,13 @@ mod tests {
 
     #[test]
     fn connect_req_defaults_preserve_ios_backward_compatibility() {
+        let _guard = crate::LAN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::rc_lan_discovery_stop();
         let req: ConnectReq =
-            serde_json::from_str(r#"{"target_id":"123 456 789"}"#).expect("valid JSON");
+            serde_json::from_str(r#"{"target_id":"123 456 789","lan_direct_addrs":null}"#)
+                .expect("valid JSON");
         assert_eq!(req.target_id, "123 456 789");
         assert_eq!(req.timeout_sec, 15);
         let cfg = req.into_ui_config(None, false, None, None);
@@ -867,6 +893,10 @@ mod tests {
 
     #[test]
     fn connect_req_respects_optional_decode_clipboard_audio_flags() {
+        let _guard = crate::LAN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::rc_lan_discovery_stop();
         let req: ConnectReq = serde_json::from_str(
             r#"{
                 "target_id": "123456789",
@@ -878,7 +908,8 @@ mod tests {
                 "prefer_hardware_decode": false,
                 "clipboard_enabled": true,
                 "audio_enabled": true,
-                "lan_direct_addr": "192.168.1.50:9901"
+                "lan_direct_addr": "192.168.1.50:9901",
+                "lan_direct_addrs": ["[::ffff:192.168.1.50]:9901", "10.0.0.50:9901"]
             }"#,
         )
         .expect("valid JSON");
@@ -897,6 +928,13 @@ mod tests {
         assert_eq!(
             cfg.lan_direct_addr,
             Some("192.168.1.50:9901".parse().unwrap())
+        );
+        assert_eq!(
+            cfg.lan_direct_addrs,
+            vec![
+                "192.168.1.50:9901".parse().unwrap(),
+                "10.0.0.50:9901".parse().unwrap(),
+            ]
         );
 
         let req_audio_off: ConnectReq =

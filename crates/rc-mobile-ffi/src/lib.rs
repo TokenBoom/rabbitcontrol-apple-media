@@ -146,11 +146,38 @@ struct LanStartOptionsReq {
     enable_active_probe: Option<bool>,
 }
 
+#[cfg(test)]
+pub(crate) static LAN_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Deserialize)]
+struct ExternalLanPeerWire {
+    instance_id: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+    #[serde(default)]
+    addr: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    addrs: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    requires_password: bool,
+    #[serde(default)]
+    device_id: Option<String>,
+}
+
 /// 按显式配置启动局域网发现(幂等,已启动直接返回 1)。
 ///
 /// JSON 参数:`{"instance_id": u64, "device_name": "...", "enable_multicast"?: bool,
 /// "enable_mdns"?: bool, "enable_active_probe"?: bool}`。
-/// 未指定开关时在 iOS 上默认全部为 `false`(纯被动融合模式)。返回 1=成功,0=参数非法。
+/// 在 `#[cfg(target_os = "ios")]` 上为 100% 遵守 Apple 无多播授权红线，固定强制使用
+/// `LanDiscoveryConfig::passive_only()`（忽略 JSON 中开启多播/内置 mDNS 的请求）。返回 1=成功,0=参数非法。
 #[no_mangle]
 pub extern "C" fn rc_lan_discovery_start_with_options(json: *const c_char) -> i32 {
     let Some(raw) = read_c_str(json) else {
@@ -163,15 +190,27 @@ pub extern "C" fn rc_lan_discovery_start_with_options(json: *const c_char) -> i3
     if guard.is_some() {
         return 1;
     }
-    let defaults = default_lan_config_for_target();
-    let cfg = LanDiscoveryConfig {
-        enable_legacy_multicast: req
-            .enable_multicast
-            .unwrap_or(defaults.enable_legacy_multicast),
-        enable_mdns: req.enable_mdns.unwrap_or(defaults.enable_mdns),
-        enable_active_probe: req
-            .enable_active_probe
-            .unwrap_or(defaults.enable_active_probe),
+    #[cfg(target_os = "ios")]
+    let cfg = {
+        let _ = (
+            req.enable_multicast,
+            req.enable_mdns,
+            req.enable_active_probe,
+        );
+        LanDiscoveryConfig::passive_only()
+    };
+    #[cfg(not(target_os = "ios"))]
+    let cfg = {
+        let defaults = default_lan_config_for_target();
+        LanDiscoveryConfig {
+            enable_legacy_multicast: req
+                .enable_multicast
+                .unwrap_or(defaults.enable_legacy_multicast),
+            enable_mdns: req.enable_mdns.unwrap_or(defaults.enable_mdns),
+            enable_active_probe: req
+                .enable_active_probe
+                .unwrap_or(defaults.enable_active_probe),
+        }
     };
     *guard = Some(LanDiscoveryHandle::spawn_with_config(
         req.instance_id,
@@ -181,11 +220,11 @@ pub extern "C" fn rc_lan_discovery_start_with_options(json: *const c_char) -> i3
     1
 }
 
-/// 停止局域网发现实例(幂等)。
+/// 停止局域网发现实例(幂等)。先摘除句柄释放全局锁再停止后台线程，杜绝持锁阻塞与潜在 AB-BA 死锁。
 #[no_mangle]
 pub extern "C" fn rc_lan_discovery_stop() {
-    let mut guard = lock_lan();
-    if let Some(mut handle) = guard.take() {
+    let handle = lock_lan().take();
+    if let Some(mut handle) = handle {
         handle.stop();
     }
 }
@@ -193,15 +232,23 @@ pub extern "C" fn rc_lan_discovery_stop() {
 /// 注入或刷新一条由宿主原生框架(如 iOS `NWBrowser` + `dnssd`)解析得到的局域网在线节点。
 ///
 /// JSON 字段:`{"instance_id": u64, "name": "...", "addr"?: "ip:port", "addrs"?: ["ip:port", ...],
-/// "requires_password"?: bool, "device_id"?: "9位设备码"}`。
+/// "requires_password"?: bool, "device_id"?: "9位设备码"}`（容忍 `"addrs": null`）。
 /// 事件常驻租约不受 6s 多播心跳 TTL 淘汰;返回 1=已写入,0=未启动/参数非法/无合法地址。
 #[no_mangle]
 pub extern "C" fn rc_lan_upsert_external_peer(json: *const c_char) -> i32 {
     let Some(raw) = read_c_str(json) else {
         return 0;
     };
-    let Ok(peer) = serde_json::from_str::<ExternalLanPeer>(raw) else {
+    let Ok(wire) = serde_json::from_str::<ExternalLanPeerWire>(raw) else {
         return 0;
+    };
+    let peer = ExternalLanPeer {
+        instance_id: wire.instance_id,
+        name: wire.name,
+        addr: wire.addr,
+        addrs: wire.addrs,
+        requires_password: wire.requires_password,
+        device_id: wire.device_id,
     };
     let guard = lock_lan();
     let Some(handle) = guard.as_ref() else {
@@ -252,8 +299,10 @@ pub extern "C" fn rc_lan_lookup_addrs_json(device_id: *const c_char) -> *mut c_c
 /// 未启动发现时返回空数组 `[]`。调用方负责释放字符串。
 #[no_mangle]
 pub extern "C" fn rc_lan_peers_json() -> *mut c_char {
-    let guard = lock_lan();
-    let peers = guard.as_ref().map(|h| h.peers()).unwrap_or_default();
+    let peers = {
+        let guard = lock_lan();
+        guard.as_ref().map(|h| h.peers()).unwrap_or_default()
+    };
     to_c_string(serde_json::to_string(&peers).unwrap_or_else(|_| "[]".to_string()))
 }
 

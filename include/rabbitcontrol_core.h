@@ -30,15 +30,20 @@ int32_t rc_lan_discovery_start(uint64_t instance_id, const char *device_name);
 
 /// 按显式配置启动局域网发现(幂等)。
 /// JSON 参数:{"instance_id": u64, "device_name": "...", "enable_multicast"?: bool,
-/// "enable_mdns"?: bool, "enable_active_probe"?: bool}。返回 1=已启动,0=参数非法。
+/// "enable_mdns"?: bool, "enable_active_probe"?: bool}。
+/// 在 iOS 目标上为 100% 满足无 multicast 授权红线，固定强制启用纯被动融合模式（忽略开启多播/内置 mDNS 的选项）。
+/// 返回 1=已启动,0=参数非法。
 int32_t rc_lan_discovery_start_with_options(const char *json);
 
-/// 停止局域网发现实例(幂等)。
+/// 停止局域网发现实例(幂等)。iOS 纯被动模式下零阻塞；非被动模式会在锁外等待后台发现线程退出。
 void rc_lan_discovery_stop(void);
 
 /// 注入或刷新一条由宿主原生框架(如 iOS `NWBrowser` + `dnssd` 发现 `_rabbitcontrol._udp`)解析得到的局域网在线节点。
 /// JSON 参数:{"instance_id": u64, "name": "...", "addr"?: "ip:port", "addrs"?: ["ip:port", ...],
-/// "requires_password"?: bool, "device_id"?: "9位设备码"}。返回 1=已写入,0=未启动/参数非法/无合法地址。
+/// "requires_password"?: bool, "device_id"?: "9位设备码"}（容忍 `"addrs": null`）。
+/// 注意：事件常驻租约不受多播心跳 TTL 淘汰，宿主切网调用 `rc_lan_clear_and_refresh` / `rc_lan_discovery_stop`
+/// 时须递增本地代际并丢弃切网前在途的异步 `dnssd` 回调，防止旧子网地址回写。
+/// 返回 1=已写入,0=未启动/参数非法/无合法地址。
 int32_t rc_lan_upsert_external_peer(const char *json);
 
 /// 摘除一条由宿主外部注入的局域网节点(收到 Bonjour Goodbye / `NWBrowser` Remove 时调用)。
@@ -48,7 +53,7 @@ void rc_lan_remove_external_peer(uint64_t instance_id);
 void rc_lan_clear_and_refresh(void);
 
 /// 按 9 位设备码查询全部已发现的局域网直连候选地址,返回 JSON 字符串数组 `["ip:port", ...]`。
-/// 用后必须 `rc_string_free` 释放。
+/// 入参为 `NULL`、未启动发现或无匹配时返回 `"[]"`。用后必须 `rc_string_free` 释放。
 char *rc_lan_lookup_addrs_json(const char *device_id);
 
 /// 当前在线局域网节点快照,JSON 数组字符串,字段:
