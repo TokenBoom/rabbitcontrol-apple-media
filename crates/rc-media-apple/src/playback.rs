@@ -1,13 +1,5 @@
-//! Apple CoreAudio 低延迟播放后端（基于 `AudioToolbox.framework` `AudioQueue` C API）。
-//!
-//! 设计要点：
-//! - 使用 4 个 20ms 缓冲块组成固定缓冲池（总排队上限 80ms，确保低延迟），
-//!   首帧入队即触发 `AudioQueueStart`（最小化排队延迟）；
-//! - 音频播放回调运行在 AudioQueue 内部线程上，通过无锁原子位掩码
-//!   `Arc<PlaybackShared>` 将播放完成的缓冲索引归还空闲池，避免实时音频线程持锁；
-//! - 当 4 个缓冲块全部在途时，`push_frame` 直接丢弃当前帧并立即返回，绝不阻塞调用线程；
-//! - `stop()` 与 `Drop` 均同步调用 `AudioQueueStop(q, 1)` + `AudioQueueDispose(q, 1)`，
-//!   在确保系统不再触发任何回调之后才回收用户数据 `Arc`。
+//! iOS PCM16 流式输出。网络线程投递到有界缓冲，AudioQueue 按硬件时钟持续取样。
+//! 输出在短暂缺帧时填零，积累足够的数据后原地恢复，播放回调不分配内存或等待锁。
 
 #![allow(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
@@ -15,15 +7,18 @@
 
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rc_audio::codec::FRAME_DURATION_MS;
 use rc_audio::{AudioPlayer, PcmFrame};
 
-/// 缓冲池深度：4 × 20ms = 80ms 延迟上限。
-const BUFFER_COUNT: usize = 4;
+mod buffer;
+use buffer::PcmBuffer;
+
+/// CoreAudio 持有三个 20ms 硬件缓冲。
+const BUFFER_COUNT: usize = 3;
 
 /// 允许的最低音频采样率（8 kHz）。
 const MIN_AUDIO_SAMPLE_RATE: u32 = 8_000;
@@ -113,7 +108,18 @@ mod raw {
         #[cfg(test)]
         pub fn AudioQueuePause(in_aq: AudioQueueRef) -> OSStatus;
 
-        pub fn AudioQueueReset(in_aq: AudioQueueRef) -> OSStatus;
+        pub fn AudioQueueSetProperty(
+            in_aq: AudioQueueRef,
+            id: u32,
+            data: *const c_void,
+            size: u32,
+        ) -> OSStatus;
+        pub fn AudioQueueGetProperty(
+            in_aq: AudioQueueRef,
+            id: u32,
+            data: *mut c_void,
+            size: *mut u32,
+        ) -> OSStatus;
 
         pub fn AudioQueueStop(in_aq: AudioQueueRef, in_immediate: u8) -> OSStatus;
 
@@ -127,95 +133,96 @@ mod raw {
     }
 }
 
-/// 回调线程与调用线程无锁共享的缓冲池空闲状态。
 struct PlaybackShared {
-    /// 位掩码：第 `i` 位为 1 表示槽位 `i`（`0..BUFFER_COUNT`）当前空闲可入队。
-    ///
-    /// 并发不变量：只有唯一生产者（`&mut AppleAudioPlayer`）清除位 `i`，
-    /// 只有 AudioQueue 回调线程（或入队失败回滚路径）置位 `i`，二者对同一槽位互斥。
-    free_mask: AtomicU8,
+    pcm: PcmBuffer,
     completions: AtomicU64,
-    /// 4 个 `AudioQueueBufferRef` 的裸地址（初始化后只读，仅用于指针比对映射索引）。
-    buffer_addrs: [AtomicUsize; BUFFER_COUNT],
-    /// 队列是否正在销毁或已销毁。
     disposed: AtomicBool,
+    enqueue_failed: AtomicBool,
+    strong_blocks: AtomicU64,
+    generation: u64,
 }
 
-impl PlaybackShared {
-    fn new() -> Self {
-        Self {
-            completions: AtomicU64::new(0),
-            free_mask: AtomicU8::new((1u8 << BUFFER_COUNT) - 1),
-            buffer_addrs: [
-                AtomicUsize::new(0),
-                AtomicUsize::new(0),
-                AtomicUsize::new(0),
-                AtomicUsize::new(0),
-            ],
-            disposed: AtomicBool::new(false),
-        }
+/// Fill and resubmit a queue-owned buffer. Only the initial priming and then the
+/// serial output callback consume PCM. No callback can run before AudioQueueStart.
+unsafe fn refill(
+    shared: &PlaybackShared,
+    queue: raw::AudioQueueRef,
+    buf: raw::AudioQueueBufferRef,
+) -> i32 {
+    // SAFETY: the caller owns this allocated buffer until it is enqueued.
+    let buf_ref = unsafe { &mut *buf };
+    let samples = buf_ref.m_audio_data_bytes_capacity as usize / std::mem::size_of::<i16>();
+    // SAFETY: AudioQueueAllocateBuffer allocated this aligned PCM16 storage with the reported capacity.
+    let dest =
+        unsafe { std::slice::from_raw_parts_mut(buf_ref.m_audio_data.cast::<i16>(), samples) };
+    if shared.pcm.render(dest) {
+        UNDERRUNS.fetch_add(1, Ordering::Relaxed);
     }
-
-    /// 弹出一个空闲缓冲索引；若 4 个缓冲全部在途则返回 `None`。
-    #[inline]
-    fn pop_free_buffer(&self) -> Option<usize> {
-        let mask = self.free_mask.load(Ordering::Acquire);
-        if mask == 0 {
-            return None;
-        }
-        let idx = mask.trailing_zeros() as usize;
-        if idx >= BUFFER_COUNT {
-            return None;
-        }
-        self.free_mask.fetch_and(!(1u8 << idx), Ordering::AcqRel);
-        Some(idx)
+    let peak = dest.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+    if peak > 512 {
+        shared.strong_blocks.fetch_add(1, Ordering::Relaxed);
     }
-
-    /// 归还空闲缓冲索引（仅在未销毁时置位）。
-    #[inline]
-    fn return_free_buffer(&self, idx: usize) {
-        if idx < BUFFER_COUNT && !self.disposed.load(Ordering::Acquire) {
-            self.free_mask.fetch_or(1u8 << idx, Ordering::Release);
-        }
+    if peak > 16 {
+        OUTPUT_WITH_SIGNAL.fetch_add(1, Ordering::Relaxed);
     }
+    buf_ref.m_audio_data_byte_size = buf_ref.m_audio_data_bytes_capacity;
+    // SAFETY: this buffer belongs to the live queue and linear PCM uses no packet descriptions.
+    unsafe { raw::AudioQueueEnqueueBuffer(queue, buf, 0, ptr::null()) }
 }
 
-/// AudioQueue 播放完成回调（运行在 AudioToolbox 内部实时线程）。
-///
-/// 无锁、绝不 panic，也不获取任何额外所有权：仅通过原子位掩码将已播完的缓冲索引归还空闲池。
 unsafe extern "C" fn audio_queue_output_callback(
-    in_user_data: *mut c_void,
-    _in_aq: raw::AudioQueueRef,
-    in_buffer: raw::AudioQueueBufferRef,
+    user: *mut c_void,
+    queue: raw::AudioQueueRef,
+    buf: raw::AudioQueueBufferRef,
 ) {
-    let _ = std::panic::catch_unwind(|| {
-        if in_user_data.is_null() || in_buffer.is_null() {
-            return;
-        }
-        // SAFETY: `in_user_data` 由 `Arc::into_raw` 创建并在 `AudioQueueDispose(q, 1)`
-        // 同步返回后才通过 `Arc::from_raw` 释放；AudioQueue 保证 dispose 返回前所有回调已结束，
-        // 因此本回调执行期间该 `PlaybackShared` 引用始终有效。
-        let shared = unsafe { &*(in_user_data as *const PlaybackShared) };
-        if shared.disposed.load(Ordering::Acquire) {
-            return;
-        }
-        let target = in_buffer as usize;
-        for (idx, addr) in shared.buffer_addrs.iter().enumerate() {
-            if addr.load(Ordering::Relaxed) == target {
-                shared.completions.fetch_add(1, Ordering::Relaxed);
-                OUTPUT_RETURNS.fetch_add(1, Ordering::Relaxed);
-                shared.free_mask.fetch_or(1u8 << idx, Ordering::Release);
-                break;
-            }
-        }
-    });
+    if user.is_null() || buf.is_null() {
+        return;
+    }
+    // SAFETY: the Arc is retained until AudioQueueDispose completes synchronously.
+    let shared = unsafe { &*user.cast::<PlaybackShared>() };
+    if shared.disposed.load(Ordering::Acquire)
+        || shared.generation != OUTPUT_GENERATION.load(Ordering::Acquire)
+    {
+        return;
+    }
+    shared.completions.fetch_add(1, Ordering::Relaxed);
+    OUTPUT_RETURNS.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: AudioQueue returned this buffer for another cycle.
+    if unsafe { refill(shared, queue, buf) } != 0 {
+        shared.enqueue_failed.store(true, Ordering::Release);
+    }
 }
 
-/// 基于 macOS `AudioQueue` 的实时 PCM16 音频播放器。
+/// The digital meter must have reported live output before a flat reading can indicate a stall.
+#[derive(Default)]
+struct MeterHealth {
+    seen_signal: bool,
+    flat_since: Option<Instant>,
+}
+
+impl MeterHealth {
+    fn stalled(&mut self, now: Instant, output_peak: f32, strong_blocks: u64) -> bool {
+        if output_peak > 0.001 {
+            self.seen_signal = true;
+            self.flat_since = None;
+        } else if self.seen_signal && strong_blocks >= 2 {
+            let since = self.flat_since.get_or_insert(now);
+            return now.duration_since(*since) > Duration::from_millis(1400);
+        } else {
+            self.flat_since = None;
+        }
+        false
+    }
+}
+
+/// 基于 Apple `AudioQueue` 的实时 PCM16 音频播放器。
 pub(crate) struct AppleAudioPlayer {
     queue: raw::AudioQueueRef,
     buffers: [raw::AudioQueueBufferRef; BUFFER_COUNT],
-    buffer_capacity_bytes: usize,
+    block_samples: usize,
+    next_meter: Instant,
+    last_strong_blocks: u64,
+    meter_health: MeterHealth,
     sample_rate: u32,
     channels: u8,
     muted: bool,
@@ -232,7 +239,7 @@ pub(crate) struct AppleAudioPlayer {
 unsafe impl Send for AppleAudioPlayer {}
 
 impl AppleAudioPlayer {
-    /// 创建并初始化 macOS `AudioQueue` 输出队列与 4 × 20ms 缓冲池。
+    /// 创建并初始化 Apple `AudioQueue` 输出队列与 3 × 20ms 缓冲池。
     pub(crate) fn new(sample_rate: u32, channels: u8) -> Result<Self, String> {
         if !(MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&sample_rate) {
             return Err(format!(
@@ -266,7 +273,15 @@ impl AppleAudioPlayer {
         let buffer_capacity_u32 = u32::try_from(buffer_capacity_bytes)
             .map_err(|_| "audio buffer capacity exceeds u32".to_string())?;
 
-        let shared = Arc::new(PlaybackShared::new());
+        let block_samples = frames_20ms * usize::from(channels);
+        let shared = Arc::new(PlaybackShared {
+            pcm: PcmBuffer::new(block_samples),
+            completions: AtomicU64::new(0),
+            disposed: AtomicBool::new(false),
+            enqueue_failed: AtomicBool::new(false),
+            strong_blocks: AtomicU64::new(0),
+            generation: OUTPUT_GENERATION.load(Ordering::Acquire),
+        });
         let user_data_ptr = Arc::into_raw(Arc::clone(&shared));
 
         let mut queue: raw::AudioQueueRef = ptr::null_mut();
@@ -312,14 +327,24 @@ impl AppleAudioPlayer {
             *slot = buf;
         }
 
-        for (idx, &buf) in buffers.iter().enumerate() {
-            shared.buffer_addrs[idx].store(buf as usize, Ordering::Release);
+        let meter_enabled = 1u32;
+        // SAFETY: the property accepts one UInt32. Unsupported meters do not affect playback.
+        unsafe {
+            raw::AudioQueueSetProperty(
+                queue,
+                u32::from_be_bytes(*b"aqme"),
+                ptr::from_ref(&meter_enabled).cast(),
+                4,
+            );
         }
 
         Ok(Self {
             queue,
             buffers,
-            buffer_capacity_bytes,
+            block_samples,
+            next_meter: Instant::now(),
+            last_strong_blocks: 0,
+            meter_health: MeterHealth::default(),
             sample_rate,
             channels,
             muted: false,
@@ -346,7 +371,6 @@ impl AppleAudioPlayer {
             }
             self.queue = ptr::null_mut();
         }
-        self.shared.free_mask.store(0, Ordering::Release);
         if !self.user_data_ptr.is_null() {
             // SAFETY: `AudioQueueDispose(q, 1)` 已同步返回，不会再有回调访问 `user_data_ptr`，
             // 因此可安全回收构造时 `Arc::into_raw` 产生的强引用。
@@ -358,109 +382,82 @@ impl AppleAudioPlayer {
         self.buffers = [ptr::null_mut(); BUFFER_COUNT];
     }
 
-    /// 弹出一个空闲缓冲索引，若 4 个缓冲全部在途则返回 `None`。
-    #[inline]
-    fn pop_free_buffer(&self) -> Option<usize> {
-        self.shared.pop_free_buffer()
-    }
-
-    /// 入队失败时归还缓冲索引，避免缓冲池泄漏。
-    #[inline]
-    fn return_free_buffer(&self, idx: usize) {
-        self.shared.return_free_buffer(idx);
+    fn sample_meter(&mut self, now: Instant) -> Result<(), String> {
+        if now < self.next_meter {
+            return Ok(());
+        }
+        self.next_meter = now + Duration::from_millis(200);
+        // CoreAudio supplies two floats (average, peak) per channel, up to stereo.
+        let mut levels = [0f32; 4];
+        let mut size = u32::from(self.channels) * 8;
+        // SAFETY: levels has space for both channels; size is bounded by the validated format.
+        let status = unsafe {
+            raw::AudioQueueGetProperty(
+                self.queue,
+                u32::from_be_bytes(*b"aqmv"),
+                levels.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        let strong = self.shared.strong_blocks.load(Ordering::Relaxed);
+        let new_strong = strong.wrapping_sub(self.last_strong_blocks);
+        self.last_strong_blocks = strong;
+        if status == 0 {
+            METER_READS.fetch_add(1, Ordering::Relaxed);
+            let peak = levels[1].max(levels[3]);
+            if peak > 0.001 {
+                METER_WITH_SIGNAL.fetch_add(1, Ordering::Relaxed);
+            }
+            if self.meter_health.stalled(now, peak, new_strong) {
+                return Err(
+                    "sustained PCM reached the queue but its output meter went silent".into(),
+                );
+            }
+        }
+        Ok(())
     }
 }
 
 impl AudioPlayer for AppleAudioPlayer {
     fn push_frame(&mut self, frame: &PcmFrame) -> Result<(), String> {
-        if self.disposed || self.queue.is_null() {
-            return Err("audio player has been stopped".to_string());
+        if self.disposed {
+            return Err("audio player has been stopped".into());
         }
-        if frame.sample_rate != self.sample_rate || frame.channels != self.channels {
-            return Err(format!(
-                "audio frame format mismatch: expected {}Hz {}ch, got {}Hz {}ch",
-                self.sample_rate, self.channels, frame.sample_rate, frame.channels
-            ));
+        if frame.sample_rate != self.sample_rate
+            || frame.channels != self.channels
+            || frame.samples.len() % usize::from(self.channels) != 0
+        {
+            return Err("audio frame format mismatch".into());
         }
-        if frame.samples.is_empty() {
+        if self.shared.enqueue_failed.load(Ordering::Acquire) {
+            return Err("audio output callback could not requeue buffer".into());
+        }
+        if self.muted || frame.samples.is_empty() {
             return Ok(());
         }
-
-        let bytes_per_frame = std::mem::size_of::<i16>() * usize::from(self.channels);
-        let max_samples_per_buf = self.buffer_capacity_bytes / std::mem::size_of::<i16>();
-        let aligned_chunk_samples =
-            (max_samples_per_buf / usize::from(self.channels)).max(1) * usize::from(self.channels);
-
-        for chunk in frame.samples.chunks(aligned_chunk_samples) {
-            let Some(buf_idx) = self.pop_free_buffer() else {
-                // 全部 4 个缓冲都在播放中：直接丢弃以控制排队延迟上界，绝不阻塞调用线程。
-                return Ok(());
-            };
-            let buf_ptr = self.buffers[buf_idx];
-            let byte_len = std::mem::size_of_val(chunk);
-
-            // SAFETY: `buf_idx` 已从 `free_indices` 独占弹出，当前不在 AudioQueue 队列中；
-            // `buf_ptr` 有效，检查 `m_audio_data` 非空并按 `bytes_per_frame` 向下对齐后再拷贝，
-            // 且 `chunk` 指向有效的本地 `i16` 切片。
-            let copy_result: Result<usize, String> = unsafe {
-                let buf = &mut *buf_ptr;
-                if buf.m_audio_data.is_null() {
-                    Err("AudioQueueBuffer m_audio_data is null".to_string())
-                } else {
-                    let cap = buf.m_audio_data_bytes_capacity as usize;
-                    let copy_bytes = (byte_len.min(cap) / bytes_per_frame) * bytes_per_frame;
-                    if copy_bytes > 0 {
-                        if self.muted {
-                            ptr::write_bytes(buf.m_audio_data.cast::<u8>(), 0, copy_bytes);
-                        } else {
-                            ptr::copy_nonoverlapping(
-                                chunk.as_ptr().cast::<u8>(),
-                                buf.m_audio_data.cast::<u8>(),
-                                copy_bytes,
-                            );
-                        }
-                        buf.m_audio_data_byte_size = copy_bytes as u32;
-                    }
-                    Ok(copy_bytes)
-                }
-            };
-            match copy_result {
-                Err(err) => {
-                    self.return_free_buffer(buf_idx);
-                    return Err(err);
-                }
-                Ok(0) => {
-                    self.return_free_buffer(buf_idx);
-                    return Ok(());
-                }
-                Ok(_) => {}
-            }
-
-            // SAFETY: `self.queue` 与 `buf_ptr` 均有效，线性 PCM 无可变包描述（传 0 / null）。
-            let enqueue_status =
-                unsafe { raw::AudioQueueEnqueueBuffer(self.queue, buf_ptr, 0, ptr::null()) };
-            if enqueue_status != 0 {
-                self.return_free_buffer(buf_idx);
-                return Err(format!(
-                    "AudioQueueEnqueueBuffer failed: OSStatus={enqueue_status}"
-                ));
-            }
-
-            if !self.started {
-                // SAFETY: `self.queue` 有效，`in_start_time = null` 表示立即开始播放。
-                let start_status = unsafe { raw::AudioQueueStart(self.queue, ptr::null()) };
-                if start_status != 0 {
-                    // 启动失败：立即重置队列，将已入队缓冲归还 `free_mask`，避免后续陷入静默 `Ok(())`。
-                    // SAFETY: `self.queue` 有效，`AudioQueueReset` 冲刷在途缓冲并经回调归还。
-                    unsafe {
-                        let _ = raw::AudioQueueReset(self.queue);
-                    }
-                    return Err(format!("AudioQueueStart failed: OSStatus={start_status}"));
-                }
-                self.started = true;
+        for chunk in frame.samples.chunks(self.block_samples) {
+            if !self.shared.pcm.push(chunk) {
+                DROPPED_SAMPLES.fetch_add(chunk.len() as u64, Ordering::Relaxed);
             }
         }
-
+        if !self.started && self.shared.pcm.available() >= self.block_samples * (BUFFER_COUNT + 2) {
+            for &buf in &self.buffers {
+                // SAFETY: the queue has not started; all buffers are owned exclusively here.
+                let status = unsafe { refill(&self.shared, self.queue, buf) };
+                if status != 0 {
+                    return Err(format!("AudioQueue priming failed: {status}"));
+                }
+            }
+            // SAFETY: the queue owns primed buffers and is started only once.
+            let status = unsafe { raw::AudioQueueStart(self.queue, ptr::null()) };
+            if status != 0 {
+                return Err(format!("AudioQueueStart failed: {status}"));
+            }
+            self.started = true;
+        }
+        if self.started {
+            self.sample_meter(Instant::now())?;
+        }
         Ok(())
     }
 
@@ -500,6 +497,11 @@ static NONSILENT_FRAMES: AtomicU64 = AtomicU64::new(0);
 static OUTPUT_RETURNS: AtomicU64 = AtomicU64::new(0);
 static OUTPUT_RECOVERIES: AtomicU64 = AtomicU64::new(0);
 static OUTPUT_ERRORS: AtomicU64 = AtomicU64::new(0);
+static UNDERRUNS: AtomicU64 = AtomicU64::new(0);
+static DROPPED_SAMPLES: AtomicU64 = AtomicU64::new(0);
+static OUTPUT_WITH_SIGNAL: AtomicU64 = AtomicU64::new(0);
+static METER_READS: AtomicU64 = AtomicU64::new(0);
+static METER_WITH_SIGNAL: AtomicU64 = AtomicU64::new(0);
 
 /// Invalidate existing queues on an iOS audio-session or output-route transition.
 pub(crate) fn set_output_active(active: bool) {
@@ -514,6 +516,11 @@ pub(crate) fn output_stats() -> serde_json::Value {
         "returned_buffers": OUTPUT_RETURNS.load(Ordering::Relaxed),
         "recoveries": OUTPUT_RECOVERIES.load(Ordering::Relaxed),
         "errors": OUTPUT_ERRORS.load(Ordering::Relaxed),
+        "reprimes": UNDERRUNS.load(Ordering::Relaxed),
+        "dropped_samples": DROPPED_SAMPLES.load(Ordering::Relaxed),
+        "signal_buffers": OUTPUT_WITH_SIGNAL.load(Ordering::Relaxed),
+        "meter_reads": METER_READS.load(Ordering::Relaxed),
+        "meter_signal": METER_WITH_SIGNAL.load(Ordering::Relaxed),
     })
 }
 
@@ -563,7 +570,7 @@ impl SessionAudioOutput {
             return false;
         };
         let completed = queue.shared.completions.load(Ordering::Acquire);
-        if completed != self.completions || queue.shared.free_mask.load(Ordering::Acquire) != 0 {
+        if completed != self.completions || !queue.started {
             self.completions = completed;
             self.last_progress = now;
         }
@@ -618,10 +625,11 @@ impl AudioPlayer for SessionAudioOutput {
 
     fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
-        if let Some(queue) = &mut self.queue {
-            queue.set_muted(muted);
+        if muted {
+            self.discard_queue(Instant::now());
         }
     }
+
     fn is_muted(&self) -> bool {
         self.muted
     }
@@ -665,7 +673,7 @@ mod tests {
             samples: vec![0i16; SAMPLES_PER_CHANNEL_20MS * usize::from(DEFAULT_CHANNELS)],
         };
 
-        // 连续推送 6 帧（超过 4 缓冲池深度），验证满池丢弃不阻塞。
+        // 连续推送六帧，验证短突发输入不会阻塞。
         for i in 0..6u32 {
             let mut f = silence.clone();
             f.timestamp_us = i * 20_000;
@@ -685,6 +693,20 @@ mod tests {
     }
 
     #[test]
+    fn meter_recovery_requires_a_previously_working_meter_and_continuous_signal() {
+        let mut health = MeterHealth::default();
+        let start = Instant::now();
+        assert!(!health.stalled(start, 0.0, 8));
+        assert!(!health.stalled(start + Duration::from_secs(3), 0.0, 8));
+        assert!(!health.stalled(start + Duration::from_secs(4), 0.2, 8));
+        assert!(!health.stalled(start + Duration::from_secs(5), 0.0, 8));
+        assert!(!health.stalled(start + Duration::from_secs(6), 0.0, 0));
+        assert!(!health.stalled(start + Duration::from_secs(7), 0.0, 8));
+        assert!(health.stalled(start + Duration::from_secs(9), 0.0, 8));
+        assert!(!health.stalled(start + Duration::from_secs(10), 0.2, 8));
+    }
+
+    #[test]
     fn paused_queue_recovers_on_the_same_player_and_stays_muted_when_requested() {
         let mut player = SessionAudioOutput::new(48000, 2).unwrap();
         let frame = PcmFrame {
@@ -693,7 +715,9 @@ mod tests {
             timestamp_us: 0,
             samples: vec![0; 1920],
         };
-        player.push_frame(&frame).expect("start output");
+        for _ in 0..6 {
+            player.push_frame(&frame).expect("start output");
+        }
         let initial = Arc::clone(&player.queue.as_ref().unwrap().shared);
         let queue = player.queue.as_ref().unwrap().queue;
         std::thread::sleep(Duration::from_millis(180));
@@ -717,26 +741,5 @@ mod tests {
         player.push_frame(&frame).unwrap();
         assert!(player.queue.is_some());
         assert!(output_stats()["recoveries"].as_u64().unwrap() >= 1);
-    }
-
-    #[test]
-    fn playback_shared_lock_free_mask_tracks_free_and_disposed_slots() {
-        let shared = PlaybackShared::new();
-        let mut taken = Vec::new();
-        while let Some(idx) = shared.pop_free_buffer() {
-            taken.push(idx);
-        }
-        assert_eq!(taken, vec![0, 1, 2, 3]);
-        assert!(shared.pop_free_buffer().is_none());
-
-        // Return slot 2 via lock-free return path.
-        shared.return_free_buffer(2);
-        assert_eq!(shared.pop_free_buffer(), Some(2));
-        assert!(shared.pop_free_buffer().is_none());
-
-        // Once disposed, returns become no-ops.
-        shared.disposed.store(true, Ordering::Release);
-        shared.return_free_buffer(1);
-        assert!(shared.pop_free_buffer().is_none());
     }
 }
