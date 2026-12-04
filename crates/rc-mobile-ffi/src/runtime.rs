@@ -518,9 +518,12 @@ struct ConnectReq {
     clipboard_enabled: bool,
     #[serde(default = "crate::session::default_audio_enabled")]
     audio_enabled: bool,
-    /// LAN 直连地址(调用方从局域网发现匹配得到,可选加速)。
+    /// LAN 直连首选地址(调用方从局域网发现匹配得到,可选加速;兼容旧单地址字段)。
     #[serde(default)]
     lan_direct_addr: Option<std::net::SocketAddr>,
+    /// LAN 直连多地址候选(可选,与 `lan_direct_addr` 及 `PeerTable` 缓存自动合并去重)。
+    #[serde(default)]
+    lan_direct_addrs: Vec<std::net::SocketAddr>,
     #[serde(default = "default_timeout")]
     timeout_sec: u64,
 }
@@ -533,6 +536,18 @@ impl ConnectReq {
         mtls_config: Option<SessionMtlsBundle>,
         owner_signer: Option<Arc<dyn rc_session::auth::OwnerTicketSigner>>,
     ) -> UiSessionConfig {
+        let mut merged_lan_addrs = Vec::new();
+        for addr in self
+            .lan_direct_addr
+            .into_iter()
+            .chain(self.lan_direct_addrs)
+            .chain(crate::lookup_discovered_lan_addrs(&self.target_id))
+        {
+            if addr.port() != 0 && !merged_lan_addrs.contains(&addr) {
+                merged_lan_addrs.push(addr);
+            }
+        }
+        let primary_lan_addr = merged_lan_addrs.first().copied();
         UiSessionConfig {
             connect_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 9901)), // grant 存在时被忽略
             password: self.password,
@@ -549,7 +564,8 @@ impl ConnectReq {
             encrypt_connection,
             mtls_config,
             owner_signer,
-            lan_direct_addr: self.lan_direct_addr,
+            lan_direct_addr: primary_lan_addr,
+            lan_direct_addrs: merged_lan_addrs,
             ..UiSessionConfig::default()
         }
     }

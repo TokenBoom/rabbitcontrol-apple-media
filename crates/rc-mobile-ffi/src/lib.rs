@@ -9,10 +9,12 @@
 //! 本 crate 是全 workspace 唯一允许 `unsafe` 的 crate,unsafe 严格限制在 FFI 边界层。
 
 use std::ffi::{CStr, CString};
+use std::net::SocketAddr;
 use std::os::raw::c_char;
 use std::sync::{Mutex, OnceLock};
 
-use rc_client_core::lan_discovery::LanDiscoveryHandle;
+use rc_client_core::lan_discovery::{ExternalLanPeer, LanDiscoveryConfig, LanDiscoveryHandle};
+use serde::Deserialize;
 
 pub mod auth;
 pub mod runtime;
@@ -72,7 +74,11 @@ fn read_c_str<'a>(ptr: *const c_char) -> Option<&'a str> {
 }
 
 // ─────────────────────────────────────────────────────────────
-// 局域网发现(W1 切片):移动端作为主控端默认仅监听,不广播。
+// 局域网发现:
+// - iOS 默认采用纯被动融合模式(`LanDiscoveryConfig::passive_only()`),绝不打开原始 UDP 多播/5353
+//   套接字,无需 `com.apple.developer.networking.multicast` 授权;由 Swift 侧通过系统 Bonjour API
+//   (`NWBrowser` + `dnssd`)发现 `_rabbitcontrol._udp` 并经 `rc_lan_upsert_external_peer` 注入。
+// - 非 iOS 目标默认保持多播 + mDNS 双栈可用。
 // ─────────────────────────────────────────────────────────────
 
 static LAN_DISCOVERY: OnceLock<Mutex<Option<LanDiscoveryHandle>>> = OnceLock::new();
@@ -85,12 +91,32 @@ fn lock_lan() -> std::sync::MutexGuard<'static, Option<LanDiscoveryHandle>> {
     lan_slot().lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 启动局域网发现后台线程。重复调用幂等(已启动则直接返回 1)。
+fn default_lan_config_for_target() -> LanDiscoveryConfig {
+    #[cfg(target_os = "ios")]
+    {
+        LanDiscoveryConfig::passive_only()
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        LanDiscoveryConfig::default()
+    }
+}
+
+pub(crate) fn lookup_discovered_lan_addrs(device_id: &str) -> Vec<SocketAddr> {
+    let guard = lock_lan();
+    guard
+        .as_ref()
+        .map(|h| h.lookup_lan_addrs(device_id))
+        .unwrap_or_default()
+}
+
+/// 启动局域网发现实例。重复调用幂等(已启动则直接返回 1)。
 ///
 /// - `instance_id`:本机随机实例 ID(过滤自身回环包)。
 /// - `device_name`:UTF-8 设备可读名称。
 ///
-/// 返回 1=已启动,0=参数非法。
+/// 在 iOS 目标上默认以纯被动融合模式启动(不打开原始多播套接字),搭配宿主 Bonjour
+/// (`NWBrowser` + `dnssd`) 外部注入接口使用。返回 1=已启动,0=参数非法。
 #[no_mangle]
 pub extern "C" fn rc_lan_discovery_start(instance_id: u64, device_name: *const c_char) -> i32 {
     let Some(name) = read_c_str(device_name) else {
@@ -100,17 +126,125 @@ pub extern "C" fn rc_lan_discovery_start(instance_id: u64, device_name: *const c
     if guard.is_some() {
         return 1;
     }
-    *guard = Some(LanDiscoveryHandle::spawn(instance_id, name.to_string()));
+    *guard = Some(LanDiscoveryHandle::spawn_with_config(
+        instance_id,
+        name.to_string(),
+        default_lan_config_for_target(),
+    ));
     1
 }
 
-/// 停止局域网发现线程(幂等)。
+#[derive(Deserialize)]
+struct LanStartOptionsReq {
+    instance_id: u64,
+    device_name: String,
+    #[serde(default)]
+    enable_multicast: Option<bool>,
+    #[serde(default)]
+    enable_mdns: Option<bool>,
+    #[serde(default)]
+    enable_active_probe: Option<bool>,
+}
+
+/// 按显式配置启动局域网发现(幂等,已启动直接返回 1)。
+///
+/// JSON 参数:`{"instance_id": u64, "device_name": "...", "enable_multicast"?: bool,
+/// "enable_mdns"?: bool, "enable_active_probe"?: bool}`。
+/// 未指定开关时在 iOS 上默认全部为 `false`(纯被动融合模式)。返回 1=成功,0=参数非法。
+#[no_mangle]
+pub extern "C" fn rc_lan_discovery_start_with_options(json: *const c_char) -> i32 {
+    let Some(raw) = read_c_str(json) else {
+        return 0;
+    };
+    let Ok(req) = serde_json::from_str::<LanStartOptionsReq>(raw) else {
+        return 0;
+    };
+    let mut guard = lock_lan();
+    if guard.is_some() {
+        return 1;
+    }
+    let defaults = default_lan_config_for_target();
+    let cfg = LanDiscoveryConfig {
+        enable_legacy_multicast: req
+            .enable_multicast
+            .unwrap_or(defaults.enable_legacy_multicast),
+        enable_mdns: req.enable_mdns.unwrap_or(defaults.enable_mdns),
+        enable_active_probe: req
+            .enable_active_probe
+            .unwrap_or(defaults.enable_active_probe),
+    };
+    *guard = Some(LanDiscoveryHandle::spawn_with_config(
+        req.instance_id,
+        req.device_name,
+        cfg,
+    ));
+    1
+}
+
+/// 停止局域网发现实例(幂等)。
 #[no_mangle]
 pub extern "C" fn rc_lan_discovery_stop() {
     let mut guard = lock_lan();
     if let Some(mut handle) = guard.take() {
         handle.stop();
     }
+}
+
+/// 注入或刷新一条由宿主原生框架(如 iOS `NWBrowser` + `dnssd`)解析得到的局域网在线节点。
+///
+/// JSON 字段:`{"instance_id": u64, "name": "...", "addr"?: "ip:port", "addrs"?: ["ip:port", ...],
+/// "requires_password"?: bool, "device_id"?: "9位设备码"}`。
+/// 事件常驻租约不受 6s 多播心跳 TTL 淘汰;返回 1=已写入,0=未启动/参数非法/无合法地址。
+#[no_mangle]
+pub extern "C" fn rc_lan_upsert_external_peer(json: *const c_char) -> i32 {
+    let Some(raw) = read_c_str(json) else {
+        return 0;
+    };
+    let Ok(peer) = serde_json::from_str::<ExternalLanPeer>(raw) else {
+        return 0;
+    };
+    let guard = lock_lan();
+    let Some(handle) = guard.as_ref() else {
+        return 0;
+    };
+    if handle.upsert_external_peer(peer) {
+        1
+    } else {
+        0
+    }
+}
+
+/// 摘除一条由宿主外部注入的局域网节点(收到 Bonjour Goodbye / `NWBrowser` Remove 时调用)。
+#[no_mangle]
+pub extern "C" fn rc_lan_remove_external_peer(instance_id: u64) {
+    let guard = lock_lan();
+    if let Some(handle) = guard.as_ref() {
+        handle.remove_external_peer(instance_id);
+    }
+}
+
+/// 切网后清空局域网发现缓存并刷新全部活跃通道(幂等)。
+#[no_mangle]
+pub extern "C" fn rc_lan_clear_and_refresh() {
+    let guard = lock_lan();
+    if let Some(handle) = guard.as_ref() {
+        handle.clear_and_refresh();
+    }
+}
+
+/// 按 9 位设备码查询全部已发现的局域网候选直连地址,返回排序去重后的 JSON 字符串数组 `["ip:port", ...]`。
+/// 调用方必须用 `rc_string_free` 释放返回字符串。
+#[no_mangle]
+pub extern "C" fn rc_lan_lookup_addrs_json(device_id: *const c_char) -> *mut c_char {
+    let addrs: Vec<String> = read_c_str(device_id)
+        .map(|did| {
+            lookup_discovered_lan_addrs(did)
+                .into_iter()
+                .map(|a| a.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    to_c_string(serde_json::to_string(&addrs).unwrap_or_else(|_| "[]".to_string()))
 }
 
 /// 获取当前在线局域网节点快照,JSON 数组字符串(字段与 `LanPeer` 一致:
@@ -124,91 +258,5 @@ pub extern "C" fn rc_lan_peers_json() -> *mut c_char {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::ffi::CString;
-
-    #[test]
-    fn version_roundtrip() {
-        let ptr = rc_core_version();
-        assert!(!ptr.is_null());
-        let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
-        unsafe { rc_string_free(ptr) };
-        assert!(!s.is_empty(), "core version must not be empty");
-        assert_eq!(s, rc_client_core::version::core_version());
-    }
-
-    #[test]
-    fn core_build_info_json_roundtrip() {
-        let ptr = rc_core_build_info_json();
-        assert!(!ptr.is_null());
-        let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
-        unsafe { rc_string_free(ptr) };
-
-        let expected = rc_client_core::version::core_build_info();
-        let value: serde_json::Value =
-            serde_json::from_str(&s).expect("rc_core_build_info_json 必须返回合法 JSON");
-        let obj = value
-            .as_object()
-            .expect("rc_core_build_info_json 必须是 JSON 对象");
-        let core_ver = obj.get("coreVersion").and_then(|v| v.as_str());
-        assert!(
-            core_ver.is_some_and(|v| !v.is_empty()),
-            "coreVersion must be a non-empty string"
-        );
-        assert_eq!(core_ver, Some(expected.core_version));
-        assert_eq!(core_ver, Some(rc_client_core::version::core_version()));
-        assert_eq!(
-            obj.get("gitCommit").and_then(|v| v.as_str()),
-            Some(expected.git_commit)
-        );
-        assert_eq!(
-            obj.get("buildTimestamp").and_then(|v| v.as_str()),
-            Some(expected.build_timestamp)
-        );
-        assert_eq!(
-            obj.get("sessionProtocolVersion").and_then(|v| v.as_u64()),
-            Some(u64::from(expected.session_protocol_version))
-        );
-        assert_eq!(
-            obj.get("punchVersion").and_then(|v| v.as_u64()),
-            Some(u64::from(expected.punch_version))
-        );
-        assert_eq!(
-            obj.get("beaconVersion").and_then(|v| v.as_u64()),
-            Some(u64::from(expected.beacon_version))
-        );
-        assert_eq!(
-            obj.get("abiVersion").and_then(|v| v.as_u64()),
-            Some(u64::from(expected.abi_version))
-        );
-
-        let leaked: &'static str = Box::leak(s.into_boxed_str());
-        let parsed: rc_client_core::version::CoreBuildInfo =
-            serde_json::from_str(leaked).expect("反序列化 CoreBuildInfo");
-        assert_eq!(parsed, expected);
-    }
-
-    #[test]
-    fn peers_empty_before_start() {
-        let ptr = rc_lan_peers_json();
-        let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
-        unsafe { rc_string_free(ptr) };
-        // 已启动则元素不定,未启动应为空数组;两种形态都必须是合法 JSON 数组
-        let v: serde_json::Value = serde_json::from_str(&s).unwrap();
-        assert!(v.is_array());
-    }
-
-    #[test]
-    fn start_is_idempotent() {
-        let name = CString::new("ffi-test").unwrap();
-        assert_eq!(rc_lan_discovery_start(42, name.as_ptr()), 1);
-        assert_eq!(rc_lan_discovery_start(42, name.as_ptr()), 1);
-        rc_lan_discovery_stop();
-    }
-
-    #[test]
-    fn start_rejects_null_name() {
-        assert_eq!(rc_lan_discovery_start(42, std::ptr::null()), 0);
-    }
-}
+#[path = "lib_tests.rs"]
+mod tests;
