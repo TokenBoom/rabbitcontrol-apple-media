@@ -10,6 +10,7 @@ use std::os::raw::c_char;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use rc_client_core::app_prefs::{DEFAULT_BITRATE_BPS, DEFAULT_FPS};
 use rc_client_core::session_bridge::{
     SessionCommand, SessionHandle, SessionUpdate, UiSessionConfig,
 };
@@ -59,14 +60,14 @@ struct OpenRequest {
     password: Option<String>,
     #[serde(default)]
     watch_only: bool,
-    #[serde(default = "default_width")]
-    width: u32,
-    #[serde(default = "default_height")]
-    height: u32,
-    #[serde(default = "default_fps")]
-    fps: u32,
-    #[serde(default = "default_bitrate")]
-    bitrate_bps: u32,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+    #[serde(default)]
+    fps: Option<u32>,
+    #[serde(default)]
+    bitrate_bps: Option<u32>,
     #[serde(default = "default_true")]
     prefer_hardware_decode: bool,
     #[serde(default)]
@@ -77,14 +78,16 @@ struct OpenRequest {
 
 impl OpenRequest {
     fn into_ui_config(self, addr: SocketAddr) -> UiSessionConfig {
+        let (width, height, fps, bitrate_bps) =
+            normalize_initial_stream_params(self.width, self.height, self.fps, self.bitrate_bps);
         UiSessionConfig {
             connect_addr: addr,
             password: self.password,
             watch_only: self.watch_only,
-            width: self.width,
-            height: self.height,
-            fps: self.fps,
-            bitrate_bps: self.bitrate_bps,
+            width,
+            height,
+            fps,
+            bitrate_bps,
             prefer_hardware: true,
             prefer_hardware_decode: self.prefer_hardware_decode,
             clipboard_enabled: self.clipboard_enabled,
@@ -100,17 +103,26 @@ pub(crate) fn default_true() -> bool {
 pub(crate) fn default_audio_enabled() -> bool {
     cfg!(target_os = "ios")
 }
-fn default_width() -> u32 {
-    1920
-}
-fn default_height() -> u32 {
-    1080
-}
-fn default_fps() -> u32 {
-    30
-}
-fn default_bitrate() -> u32 {
-    8_000_000
+
+/// 归一化初始建连流参数：
+/// - 仅当 `width > 0 && height > 0` 时保留显式分辨率；其余（省略/`null`/全 `0`/单边 `0`）统一归为 `(0, 0)`，
+///   由被控端按当前显示模式与自动 Retina HiDPI 1:1 协商，避免单边为 `0` 触发握手协议拒绝；
+/// - `fps` / `bitrate_bps` 省略、`null` 或为 `0` 时对齐 `rc_client_core::app_prefs::{DEFAULT_FPS, DEFAULT_BITRATE_BPS}`。
+pub(crate) fn normalize_initial_stream_params(
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<u32>,
+    bitrate_bps: Option<u32>,
+) -> (u32, u32, u32, u32) {
+    let (w, h) = match (width, height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => (w, h),
+        _ => (0, 0),
+    };
+    let fps = fps.filter(|&v| v > 0).unwrap_or(DEFAULT_FPS);
+    let bitrate_bps = bitrate_bps
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_BITRATE_BPS);
+    (w, h, fps, bitrate_bps)
 }
 
 /// 将工具通道权限序列化为与 `SessionUpdate::ToolPermissionsUpdated.data` 对齐的 JSON 对象。
@@ -356,21 +368,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn open_request_defaults_preserve_ios_backward_compatibility() {
+    fn open_request_defaults_align_with_core_native_display_and_stream_prefs() {
         let req: OpenRequest =
             serde_json::from_str(r#"{"connect_addr":"127.0.0.1:9901"}"#).expect("valid JSON");
         let addr: SocketAddr = req.connect_addr.parse().unwrap();
         let cfg = req.into_ui_config(addr);
+        let core_defaults = UiSessionConfig::default();
 
         assert_eq!(cfg.connect_addr, addr);
         assert!(cfg.prefer_hardware);
         assert!(cfg.prefer_hardware_decode);
         assert!(!cfg.clipboard_enabled);
         assert_eq!(cfg.audio_enabled, cfg!(target_os = "ios"));
-        assert_eq!(cfg.width, 1920);
-        assert_eq!(cfg.height, 1080);
-        assert_eq!(cfg.fps, 30);
-        assert_eq!(cfg.bitrate_bps, 8_000_000);
+        assert_eq!(cfg.width, 0);
+        assert_eq!(cfg.height, 0);
+        assert_eq!(cfg.fps, DEFAULT_FPS);
+        assert_eq!(cfg.bitrate_bps, DEFAULT_BITRATE_BPS);
+        assert_eq!(cfg.width, core_defaults.width);
+        assert_eq!(cfg.height, core_defaults.height);
+        assert_eq!(cfg.fps, core_defaults.fps);
+        assert_eq!(cfg.bitrate_bps, core_defaults.bitrate_bps);
+    }
+
+    #[test]
+    fn open_request_normalizes_zero_partial_and_null_stream_params() {
+        let addr: SocketAddr = "127.0.0.1:9901".parse().unwrap();
+        for payload in [
+            r#"{"connect_addr":"127.0.0.1:9901","width":0,"height":0,"fps":0,"bitrate_bps":0}"#,
+            r#"{"connect_addr":"127.0.0.1:9901","width":null,"height":null,"fps":null,"bitrate_bps":null}"#,
+            r#"{"connect_addr":"127.0.0.1:9901","width":1920}"#,
+            r#"{"connect_addr":"127.0.0.1:9901","height":1080}"#,
+            r#"{"connect_addr":"127.0.0.1:9901","width":1920,"height":0}"#,
+            r#"{"connect_addr":"127.0.0.1:9901","width":0,"height":1080}"#,
+        ] {
+            let req: OpenRequest = serde_json::from_str(payload).expect(payload);
+            let cfg = req.into_ui_config(addr);
+            assert_eq!(cfg.width, 0, "payload={payload}");
+            assert_eq!(cfg.height, 0, "payload={payload}");
+            assert_eq!(cfg.fps, DEFAULT_FPS, "payload={payload}");
+            assert_eq!(cfg.bitrate_bps, DEFAULT_BITRATE_BPS, "payload={payload}");
+        }
+
+        // 非法类型仍严格拒收，不静默回退。
+        assert!(serde_json::from_str::<OpenRequest>(
+            r#"{"connect_addr":"127.0.0.1:9901","width":-1}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<OpenRequest>(
+            r#"{"connect_addr":"127.0.0.1:9901","fps":"60"}"#
+        )
+        .is_err());
     }
 
     #[test]

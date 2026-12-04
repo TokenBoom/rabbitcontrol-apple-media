@@ -504,14 +504,14 @@ struct ConnectReq {
     password: Option<String>,
     #[serde(default)]
     watch_only: bool,
-    #[serde(default = "default_width")]
-    width: u32,
-    #[serde(default = "default_height")]
-    height: u32,
-    #[serde(default = "default_fps")]
-    fps: u32,
-    #[serde(default = "default_bitrate")]
-    bitrate_bps: u32,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+    #[serde(default)]
+    fps: Option<u32>,
+    #[serde(default)]
+    bitrate_bps: Option<u32>,
     #[serde(default = "crate::session::default_true")]
     prefer_hardware_decode: bool,
     #[serde(default)]
@@ -556,14 +556,20 @@ impl ConnectReq {
             }
         }
         let primary_lan_addr = merged_lan_addrs.first().copied();
+        let (width, height, fps, bitrate_bps) = crate::session::normalize_initial_stream_params(
+            self.width,
+            self.height,
+            self.fps,
+            self.bitrate_bps,
+        );
         UiSessionConfig {
             connect_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 9901)), // grant 存在时被忽略
             password: self.password,
             watch_only: self.watch_only,
-            width: self.width,
-            height: self.height,
-            fps: self.fps,
-            bitrate_bps: self.bitrate_bps,
+            width,
+            height,
+            fps,
+            bitrate_bps,
             prefer_hardware: true,
             prefer_hardware_decode: self.prefer_hardware_decode,
             clipboard_enabled: self.clipboard_enabled,
@@ -579,18 +585,6 @@ impl ConnectReq {
     }
 }
 
-fn default_width() -> u32 {
-    1920
-}
-fn default_height() -> u32 {
-    1080
-}
-fn default_fps() -> u32 {
-    30
-}
-fn default_bitrate() -> u32 {
-    8_000_000
-}
 fn default_timeout() -> u64 {
     15
 }
@@ -865,10 +859,12 @@ fn build_mtls_bundle_parts(
 
 #[cfg(test)]
 mod tests {
+    use rc_client_core::app_prefs::{DEFAULT_BITRATE_BPS, DEFAULT_FPS};
+
     use super::*;
 
     #[test]
-    fn connect_req_defaults_preserve_ios_backward_compatibility() {
+    fn connect_req_defaults_align_with_core_native_display_and_stream_prefs() {
         let _guard = crate::LAN_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -879,16 +875,52 @@ mod tests {
         assert_eq!(req.target_id, "123 456 789");
         assert_eq!(req.timeout_sec, 15);
         let cfg = req.into_ui_config(None, false, None, None);
+        let core_defaults = UiSessionConfig::default();
 
         assert!(cfg.prefer_hardware);
         assert!(cfg.prefer_hardware_decode);
         assert!(!cfg.clipboard_enabled);
         assert_eq!(cfg.audio_enabled, cfg!(target_os = "ios"));
-        assert_eq!(cfg.width, 1920);
-        assert_eq!(cfg.height, 1080);
-        assert_eq!(cfg.fps, 30);
-        assert_eq!(cfg.bitrate_bps, 8_000_000);
+        assert_eq!(cfg.width, 0);
+        assert_eq!(cfg.height, 0);
+        assert_eq!(cfg.fps, DEFAULT_FPS);
+        assert_eq!(cfg.bitrate_bps, DEFAULT_BITRATE_BPS);
+        assert_eq!(cfg.width, core_defaults.width);
+        assert_eq!(cfg.height, core_defaults.height);
+        assert_eq!(cfg.fps, core_defaults.fps);
+        assert_eq!(cfg.bitrate_bps, core_defaults.bitrate_bps);
         assert!(cfg.lan_direct_addr.is_none());
+    }
+
+    #[test]
+    fn connect_req_normalizes_zero_partial_and_null_stream_params() {
+        let _guard = crate::LAN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::rc_lan_discovery_stop();
+        for payload in [
+            r#"{"target_id":"123456789","width":0,"height":0,"fps":0,"bitrate_bps":0}"#,
+            r#"{"target_id":"123456789","width":null,"height":null,"fps":null,"bitrate_bps":null}"#,
+            r#"{"target_id":"123456789","width":1920}"#,
+            r#"{"target_id":"123456789","height":1080}"#,
+            r#"{"target_id":"123456789","width":1920,"height":0}"#,
+            r#"{"target_id":"123456789","width":0,"height":1080}"#,
+        ] {
+            let req: ConnectReq = serde_json::from_str(payload).expect(payload);
+            let cfg = req.into_ui_config(None, false, None, None);
+            assert_eq!(cfg.width, 0, "payload={payload}");
+            assert_eq!(cfg.height, 0, "payload={payload}");
+            assert_eq!(cfg.fps, DEFAULT_FPS, "payload={payload}");
+            assert_eq!(cfg.bitrate_bps, DEFAULT_BITRATE_BPS, "payload={payload}");
+        }
+
+        // 非法类型仍严格拒收，不静默回退。
+        assert!(
+            serde_json::from_str::<ConnectReq>(r#"{"target_id":"123456789","width":-1}"#).is_err()
+        );
+        assert!(
+            serde_json::from_str::<ConnectReq>(r#"{"target_id":"123456789","fps":"60"}"#).is_err()
+        );
     }
 
     #[test]
