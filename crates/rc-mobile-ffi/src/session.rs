@@ -27,8 +27,17 @@ use crate::{read_c_str, to_c_string};
 
 const SESSION_CLOSE_MAX_WAIT: Duration = Duration::from_millis(300);
 
-fn sessions() -> &'static Mutex<HashMap<u64, SessionHandle>> {
-    static SESSIONS: OnceLock<Mutex<HashMap<u64, SessionHandle>>> = OnceLock::new();
+#[path = "session_controls.rs"]
+mod controls;
+use controls::{ControlState, MobileCommand};
+
+struct RegisteredSession {
+    handle: SessionHandle,
+    control: ControlState,
+}
+
+fn sessions() -> &'static Mutex<HashMap<u64, RegisteredSession>> {
+    static SESSIONS: OnceLock<Mutex<HashMap<u64, RegisteredSession>>> = OnceLock::new();
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -37,19 +46,42 @@ fn next_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-fn lock_sessions() -> std::sync::MutexGuard<'static, HashMap<u64, SessionHandle>> {
+fn lock_sessions() -> std::sync::MutexGuard<'static, HashMap<u64, RegisteredSession>> {
     sessions().lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// 在会话上执行短闭包(供 tools/runtime 复用);会话不存在返回 None。
 pub(crate) fn with_session<R>(id: u64, f: impl FnOnce(&SessionHandle) -> R) -> Option<R> {
-    lock_sessions().get(&id).map(f)
+    lock_sessions().get(&id).map(|session| f(&session.handle))
+}
+
+/// 在具有远端控制权限的已连接会话上执行短闭包（供工具调用统一执行观看模式与连接态守卫）。
+pub(crate) fn with_control_session<R>(
+    id: u64,
+    f: impl FnOnce(&SessionHandle) -> R,
+) -> Result<R, FfiError> {
+    let sessions = lock_sessions();
+    let session = sessions.get(&id).ok_or_else(FfiError::session_not_found)?;
+    if !session.handle.is_running() {
+        return Err(FfiError::resolved(
+            codes::SESSION_DISCONNECTED,
+            "会话已结束",
+        ));
+    }
+    session.control.require_control()?;
+    Ok(f(&session.handle))
 }
 
 /// 注册会话句柄并返回 id(供 runtime 一键连接复用)。
-pub(crate) fn register_session(handle: SessionHandle) -> u64 {
+pub(crate) fn register_session(handle: SessionHandle, watch_only: bool, owner: bool) -> u64 {
     let id = next_id();
-    lock_sessions().insert(id, handle);
+    lock_sessions().insert(
+        id,
+        RegisteredSession {
+            handle,
+            control: ControlState::new(watch_only, owner),
+        },
+    );
     id
 }
 
@@ -76,6 +108,8 @@ struct OpenRequest {
     clipboard_enabled: bool,
     #[serde(default = "default_audio_enabled")]
     audio_enabled: bool,
+    #[serde(default)]
+    tools_only: bool,
 }
 
 impl OpenRequest {
@@ -94,6 +128,7 @@ impl OpenRequest {
             prefer_hardware_decode: self.prefer_hardware_decode,
             clipboard_enabled: self.clipboard_enabled,
             audio_enabled: self.audio_enabled,
+            tools_only: self.tools_only,
             ..UiSessionConfig::default()
         }
     }
@@ -192,10 +227,11 @@ pub extern "C" fn rc_session_open(json: *const c_char) -> *mut c_char {
                 FfiError::invalid_input(format!("connect_addr 非法: {}", req.connect_addr))
             })?;
             let cfg = req.into_ui_config(addr);
+            let watch_only = cfg.watch_only;
             let handle = SessionHandle::try_spawn(cfg).map_err(|e| {
                 FfiError::resolved(codes::COMMON_UNKNOWN, format!("启动远控会话线程失败: {e}"))
             })?;
-            Ok(register_session(handle))
+            Ok(register_session(handle, watch_only, false))
         })();
         match result {
             Ok(id) => to_c_string(serde_json::json!({ "session_id": id }).to_string()),
@@ -219,17 +255,22 @@ pub extern "C" fn rc_session_poll(json: *const c_char) -> *mut c_char {
             };
             let req: Req =
                 serde_json::from_str(s).map_err(|e| FfiError::invalid_json(e.to_string()))?;
-            // 仅在 SESSIONS 锁内排空原始事件并快照原子/权限状态，释放锁后再做归一化与 JSON 序列化。
+            // 仅在 SESSIONS 锁内排空原始事件、推进控制状态并快照原子/权限状态，释放锁后再做归一化与 JSON 序列化。
             let (raw_updates, running, perms) = {
-                let sessions = lock_sessions();
-                let Some(handle) = sessions.get(&req.session_id) else {
+                let mut sessions = lock_sessions();
+                let Some(session) = sessions.get_mut(&req.session_id) else {
                     return Err(FfiError::session_not_found());
                 };
                 let mut raw = Vec::new();
-                while let Some(update) = handle.try_recv_update() {
+                while let Some(update) = session.handle.try_recv_update() {
+                    session.control.observe(&update);
                     raw.push(update);
                 }
-                (raw, handle.is_running(), handle.tool_permissions())
+                (
+                    raw,
+                    session.handle.is_running(),
+                    session.handle.tool_permissions(),
+                )
             };
             let updates: Vec<SessionUpdate> = raw_updates
                 .into_iter()
@@ -285,7 +326,7 @@ pub extern "C" fn rc_session_command(json: *const c_char) -> *mut c_char {
         #[derive(Deserialize)]
         struct Req {
             session_id: u64,
-            command: SessionCommand,
+            command: MobileCommand,
         }
         let result: Result<(), FfiError> = (|| {
             let Some(s) = read_c_str(json) else {
@@ -293,12 +334,7 @@ pub extern "C" fn rc_session_command(json: *const c_char) -> *mut c_char {
             };
             let req: Req =
                 serde_json::from_str(s).map_err(|e| FfiError::invalid_json(e.to_string()))?;
-            let sessions = lock_sessions();
-            let Some(handle) = sessions.get(&req.session_id) else {
-                return Err(FfiError::session_not_found());
-            };
-            handle.send(req.command);
-            Ok(())
+            controls::dispatch_command(req.session_id, req.command)
         })();
         match result {
             Ok(()) => to_c_string(r#"{"ok":true}"#.to_string()),
@@ -366,10 +402,10 @@ pub extern "C" fn rc_session_input(json: *const c_char) -> *mut c_char {
                 other => return Err(FfiError::invalid_input(format!("kind 非法: {other}"))),
             };
             let sessions = lock_sessions();
-            let Some(handle) = sessions.get(&req.session_id) else {
+            let Some(session) = sessions.get(&req.session_id) else {
                 return Err(FfiError::session_not_found());
             };
-            handle.send_input(ev);
+            session.handle.send_input(ev);
             Ok(())
         })();
         match result {
@@ -396,10 +432,10 @@ pub extern "C" fn rc_session_close(json: *const c_char) -> *mut c_char {
             };
             let req: Req =
                 serde_json::from_str(s).map_err(|e| FfiError::invalid_json(e.to_string()))?;
-            let Some(handle) = lock_sessions().remove(&req.session_id) else {
+            let Some(session) = lock_sessions().remove(&req.session_id) else {
                 return Ok(()); // 已关闭,幂等
             };
-            handle.detach_and_abort(SESSION_CLOSE_MAX_WAIT);
+            session.handle.detach_and_abort(SESSION_CLOSE_MAX_WAIT);
             Ok(())
         })();
         match result {

@@ -11,6 +11,11 @@
 extern "C" {
 #endif
 
+// Optional capabilities advertised by this build to mobile callers.
+#define RC_HAS_RUNTIME_CONNECTION_MODE 1
+#define RC_HAS_DEBUG_LOG_SET_ENABLED 1
+void rc_debug_log_set_enabled(bool enabled);
+
 /// 返回核心库版本字符串。返回值由 Rust 侧分配,用后必须 `rc_string_free` 释放。
 char *rc_core_version(void);
 
@@ -136,6 +141,10 @@ char *rc_session_close(const char *json);
 /// 注册 Apple 媒体通路(VT 解码器+帧泵渲染器),幂等,返回 1 成功。
 /// App 启动时调用一次;来自 rabbitcontrol-apple-media 仓(合并进本 xcframework)。
 int rc_apple_media_init(void);
+#if defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__) || defined(__ENVIRONMENT_IPHONE_SIMULATOR_VERSION_MIN_REQUIRED__)
+#define RC_HAS_IOS_AUDIO_RECOVERY 1
+void rc_apple_audio_output_set_active(bool active);
+#endif
 void rc_apple_clipboard_reset(void);
 int rc_apple_clipboard_send(const char *json_text);
 char *rc_apple_clipboard_take(void);

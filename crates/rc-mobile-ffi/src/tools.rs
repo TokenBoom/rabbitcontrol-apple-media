@@ -46,12 +46,29 @@ enum ToolOp {
         id: u64,
     },
     FileClearFinished,
+    FileRemoveTransfer {
+        id: u64,
+    },
+    FileRenameRemote {
+        path: String,
+        new_name: String,
+    },
+    FileDeleteRemote {
+        path: String,
+    },
     // ── 终端 ──
     TerminalOpen {
         cols: u16,
         rows: u16,
     },
     TerminalList,
+    TerminalRename {
+        term_id: u32,
+        name: String,
+    },
+    TerminalUnlock {
+        password: String,
+    },
     TerminalAttach {
         term_id: u32,
         cols: u16,
@@ -114,12 +131,30 @@ pub extern "C" fn rc_tools_call(session_id: u64, json: *const c_char) -> *mut c_
             };
             let op: ToolOp = serde_json::from_str(s)
                 .map_err(|e| FfiError::invalid_json(format!("参数解析: {e}")))?;
-            // 仅短持 SESSIONS 锁克隆轻量化 ToolClientHandle，锁外执行命令。
-            let tools = crate::session::with_session(session_id, |h| h.tools())
-                .ok_or_else(FfiError::session_not_found)?;
+            // 仅短持 SESSIONS 锁校验观看模式/连接态并克隆轻量化 ToolClientHandle，锁外执行命令。
+            if let ToolOp::TerminalUnlock { password } = &op {
+                let unlock_res = crate::session::with_control_session(session_id, |h| {
+                    h.submit_terminal_unlock_typed(password.clone(), None)
+                })?;
+                unlock_res.map_err(tool_error_to_ffi)?;
+                return Ok(serde_json::json!({ "ok": true }));
+            }
+            let tools = crate::session::with_control_session(session_id, |h| h.tools())?;
             let exec: Result<serde_json::Value, ToolClientError> = (|| match &op {
                 ToolOp::FileListRemote { path } => {
                     tools.file_list_remote_typed(path.clone())?;
+                    Ok(serde_json::json!({ "ok": true }))
+                }
+                ToolOp::FileRemoveTransfer { id } => {
+                    tools.file_remove_transfer_typed(*id)?;
+                    Ok(serde_json::json!({ "ok": true }))
+                }
+                ToolOp::FileRenameRemote { path, new_name } => {
+                    tools.file_rename_remote_typed(path.clone(), new_name.clone())?;
+                    Ok(serde_json::json!({ "ok": true }))
+                }
+                ToolOp::FileDeleteRemote { path } => {
+                    tools.file_delete_remote_typed(path.clone())?;
                     Ok(serde_json::json!({ "ok": true }))
                 }
                 ToolOp::FileMkdir { parent, name } => {
@@ -151,6 +186,13 @@ pub extern "C" fn rc_tools_call(session_id: u64, json: *const c_char) -> *mut c_
                 ToolOp::TerminalOpen { cols, rows } => {
                     let id = tools.terminal_open_typed(*cols, *rows)?;
                     Ok(serde_json::json!({ "ok": true, "term_id": id }))
+                }
+                ToolOp::TerminalRename { term_id, name } => {
+                    tools.terminal_rename_typed(*term_id, name)?;
+                    Ok(serde_json::json!({ "ok": true }))
+                }
+                ToolOp::TerminalUnlock { .. } => {
+                    unreachable!("TerminalUnlock handled above")
                 }
                 ToolOp::TerminalList => {
                     tools.terminal_list_typed()?;

@@ -9,6 +9,23 @@ use rc_client_core::signal_client::TokenProvider;
 
 use super::*;
 
+pub(crate) fn install_test_signal_for_unit_test(
+    handle: SignalClientHandle,
+) -> Arc<SignalClientHandle> {
+    handle.set_drop_max_wait(Some(SIGNAL_STOP_MAX_WAIT));
+    let arc = Arc::new(handle);
+    let rt = clone_runtime().expect("rc_runtime_init required");
+    let old = rt
+        .signal
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(Arc::clone(&arc));
+    if let Some(old) = old {
+        stop_signal_bounded(old);
+    }
+    arc
+}
+
 fn take_json(ptr: *mut c_char) -> serde_json::Value {
     assert!(!ptr.is_null());
     let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
@@ -122,6 +139,40 @@ fn connect_req_respects_optional_decode_clipboard_audio_flags() {
             .expect("valid JSON");
     let cfg_audio_off = req_audio_off.into_ui_config(None, false, None, None);
     assert!(!cfg_audio_off.audio_enabled);
+}
+
+#[test]
+fn connect_req_supports_connection_mode_tools_only_force_relay_and_debug_log_toggle() {
+    use rc_client_core::app_prefs::ConnectionMode;
+    let _guard = crate::LAN_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    crate::rc_lan_discovery_stop();
+
+    let req: ConnectReq = serde_json::from_str(
+        r#"{
+            "target_id": "123456789",
+            "tools_only": true,
+            "connection_mode": "tcp_relay",
+            "encrypt_connection": false
+        }"#,
+    )
+    .expect("valid JSON");
+    assert_eq!(req.encrypt_connection, Some(false));
+    let cfg = req.into_ui_config(None, false, None, None);
+    assert!(cfg.tools_only);
+    assert_eq!(cfg.connection_mode, ConnectionMode::TcpRelay);
+    assert!(cfg.force_relay);
+
+    let req_p2p: ConnectReq = serde_json::from_str(
+        r#"{"target_id":"123456789","connection_mode":"p2p_only","force_relay":false}"#,
+    )
+    .expect("valid JSON");
+    let cfg_p2p = req_p2p.into_ui_config(None, true, None, None);
+    assert_eq!(cfg_p2p.connection_mode, ConnectionMode::P2pOnly);
+    assert!(!cfg_p2p.force_relay);
+
+    crate::rc_debug_log_set_enabled(false);
 }
 
 #[test]
@@ -347,13 +398,13 @@ fn dropping_concurrent_signal_clone_after_stop_does_not_block_on_stalled_worker(
         "rc_signal_stop should return promptly when another caller holds a clone"
     );
 
-    // 2) Dropping the last Arc clone MUST ALSO return immediately via ManagedSignalHandle::drop
-    //    instead of falling through to unbounded SignalClientHandle::drop::join()!
+    // 2) Dropping the last Arc clone MUST ALSO return immediately via SignalClientHandle::drop
+    //    (bounded via set_drop_max_wait(Some(Duration::ZERO))) instead of unbounded join()!
     let t_drop = Instant::now();
     drop(held_clone);
     assert!(
         t_drop.elapsed() < Duration::from_millis(300),
-        "dropping last ManagedSignalHandle clone after stop must not block on stalled worker, elapsed={:?}",
+        "dropping last SignalClientHandle clone after stop must not block on stalled worker, elapsed={:?}",
         t_drop.elapsed()
     );
 

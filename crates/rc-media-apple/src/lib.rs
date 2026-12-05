@@ -49,7 +49,7 @@ impl rc_audio::AudioBackendProvider for PlaybackProvider {
         rate: u32,
         channels: u8,
     ) -> std::result::Result<Box<dyn rc_audio::AudioPlayer>, String> {
-        Ok(Box::new(playback::AppleAudioPlayer::new(rate, channels)?))
+        Ok(Box::new(playback::SessionAudioOutput::new(rate, channels)?))
     }
 }
 
@@ -409,24 +409,46 @@ fn init_once_with(cell: &OnceLock<bool>, register_fn: impl FnOnce() -> bool) -> 
     }
 }
 
-/// 帧链路诊断计数:`{"presented_cvpb":n,"presented_cpu":n,"taken":n}`。
+/// Signal a change to the iOS audio session. Replacement happens on the playback thread.
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn rc_apple_audio_output_set_active(active: bool) {
+    ffi_guard::catch_unwind_void(|| {
+        playback::set_output_active(active);
+    });
+}
+
+/// 帧链路诊断计数:`{"presented_cvpb":n,"presented_cpu":n,"taken":n}`（iOS 额外附带 `"audio"`）。
 /// presented_cvpb=0 且 presented_cpu>0 → 解码走了软件兜底(CPU 帧被吞,黑屏根因);
 /// 两者皆 0 → 网络/会话侧无帧到达。
 #[no_mangle]
 pub extern "C" fn rc_apple_media_stats() -> *mut c_char {
     ffi_guard::catch_unwind_c_str(|| {
-        let mut buf = Vec::with_capacity(96);
-        let _ = write!(
-            &mut buf,
-            r#"{{"presented_cvpb":{},"presented_cpu":{},"taken":{}}}"#,
-            FRAMES_CVPB.load(Ordering::Relaxed),
-            FRAMES_CPU.load(Ordering::Relaxed),
-            FRAMES_TAKEN.load(Ordering::Relaxed),
-        );
-        buf.push(0);
-        match std::ffi::CString::from_vec_with_nul(buf) {
-            Ok(cs) => cs.into_raw(),
-            Err(_) => empty_json_object_c_string(),
+        #[cfg(target_os = "ios")]
+        {
+            let stats = serde_json::json!({
+                "presented_cvpb": FRAMES_CVPB.load(Ordering::Relaxed),
+                "presented_cpu": FRAMES_CPU.load(Ordering::Relaxed),
+                "taken": FRAMES_TAKEN.load(Ordering::Relaxed),
+                "audio": playback::output_stats(),
+            });
+            to_c_string(stats.to_string())
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let mut buf = Vec::with_capacity(96);
+            let _ = write!(
+                &mut buf,
+                r#"{{"presented_cvpb":{},"presented_cpu":{},"taken":{}}}"#,
+                FRAMES_CVPB.load(Ordering::Relaxed),
+                FRAMES_CPU.load(Ordering::Relaxed),
+                FRAMES_TAKEN.load(Ordering::Relaxed),
+            );
+            buf.push(0);
+            match std::ffi::CString::from_vec_with_nul(buf) {
+                Ok(cs) => cs.into_raw(),
+                Err(_) => empty_json_object_c_string(),
+            }
         }
     })
 }

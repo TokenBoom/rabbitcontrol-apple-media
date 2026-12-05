@@ -36,49 +36,11 @@ use crate::{read_c_str, to_c_string};
 
 const SIGNAL_STOP_MAX_WAIT: Duration = Duration::from_millis(300);
 
-pub(crate) struct ManagedSignalHandle {
-    inner: SignalClientHandle,
-    stop_requested: AtomicBool,
-}
-
-impl ManagedSignalHandle {
-    fn new(inner: SignalClientHandle) -> Self {
-        Self {
-            inner,
-            stop_requested: AtomicBool::new(false),
-        }
-    }
-
-    fn mark_stop_requested(&self) {
-        self.stop_requested.store(true, Ordering::Release);
-        self.inner.request_stop();
-    }
-}
-
-impl std::ops::Deref for ManagedSignalHandle {
-    type Target = SignalClientHandle;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl Drop for ManagedSignalHandle {
-    fn drop(&mut self) {
-        let wait = if self.stop_requested.load(Ordering::Acquire) {
-            Duration::ZERO
-        } else {
-            SIGNAL_STOP_MAX_WAIT
-        };
-        self.inner.detach_and_stop_mut(wait);
-    }
-}
-
 struct Runtime {
     auth: Arc<AuthSessionManager>,
     external_auth: bool,
     cert_manager: Arc<CertManager>,
-    signal: Mutex<Option<Arc<ManagedSignalHandle>>>,
+    signal: Mutex<Option<Arc<SignalClientHandle>>>,
     /// 单调递增信令生命周期代际号：防止并发 `rc_signal_start` 在网络返回后把过期句柄回写覆盖
     /// 更新的启动或已执行的 `rc_signal_stop` / `rc_runtime_init`。
     signal_gen: AtomicU64,
@@ -108,7 +70,7 @@ fn clone_runtime() -> Result<Arc<Runtime>, FfiError> {
     })
 }
 
-fn clone_active_signal(rt: &Runtime) -> Option<Arc<ManagedSignalHandle>> {
+fn clone_active_signal(rt: &Runtime) -> Option<Arc<SignalClientHandle>> {
     rt.signal
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -116,10 +78,11 @@ fn clone_active_signal(rt: &Runtime) -> Option<Arc<ManagedSignalHandle>> {
         .map(Arc::clone)
 }
 
-fn stop_signal_bounded(old: Arc<ManagedSignalHandle>) {
-    old.mark_stop_requested();
-    if let Ok(mut owned) = Arc::try_unwrap(old) {
-        owned.inner.detach_and_stop_mut(SIGNAL_STOP_MAX_WAIT);
+fn stop_signal_bounded(old: Arc<SignalClientHandle>) {
+    old.set_drop_max_wait(Some(Duration::ZERO));
+    old.request_stop();
+    if let Ok(owned) = Arc::try_unwrap(old) {
+        owned.detach_and_stop(SIGNAL_STOP_MAX_WAIT);
     }
 }
 
@@ -550,23 +513,22 @@ pub extern "C" fn rc_signal_start(json: *const c_char) -> *mut c_char {
                             .map_err(|e| e.to_ui_error(MOBILE_ERROR_PLATFORM).code)
                     }
                 });
-            let handle = Arc::new(ManagedSignalHandle::new(
-                SignalClientHandle::spawn_with_options(
-                    cfg.clone(),
-                    hostname,
-                    req.lan_addrs.clone().unwrap_or_default(),
-                    SignalClientOptions {
-                        token_provider: Some(token_provider),
-                        token_refresher: Some(token_refresher),
-                        device_pubkey: Some(rt.cert_manager.device_pubkey_hex()),
-                        allow_remote_assist: false,
-                        allow_remote_control: Some(false),
-                        dynamic_lan_discovery: true,
-                        upnp_enabled: false,
-                    },
-                    |_| {},
-                ),
+            let handle = Arc::new(SignalClientHandle::spawn_with_options(
+                cfg.clone(),
+                hostname,
+                req.lan_addrs.clone().unwrap_or_default(),
+                SignalClientOptions {
+                    token_provider: Some(token_provider),
+                    token_refresher: Some(token_refresher),
+                    device_pubkey: Some(rt.cert_manager.device_pubkey_hex()),
+                    allow_remote_assist: false,
+                    allow_remote_control: Some(false),
+                    dynamic_lan_discovery: true,
+                    upnp_enabled: false,
+                },
+                |_| {},
             ));
+            handle.set_drop_max_wait(Some(SIGNAL_STOP_MAX_WAIT));
 
             let superseded = {
                 let mut slot = rt.signal.lock().unwrap_or_else(|e| e.into_inner());
@@ -636,6 +598,14 @@ struct ConnectReq {
     clipboard_enabled: bool,
     #[serde(default = "crate::session::default_audio_enabled")]
     audio_enabled: bool,
+    #[serde(default)]
+    tools_only: bool,
+    #[serde(default)]
+    connection_mode: rc_client_core::app_prefs::ConnectionMode,
+    #[serde(default)]
+    force_relay: bool,
+    #[serde(default)]
+    encrypt_connection: Option<bool>,
     /// LAN 直连首选地址(调用方从局域网发现匹配得到,可选加速;兼容旧单地址字段)。
     #[serde(default)]
     lan_direct_addr: Option<std::net::SocketAddr>,
@@ -680,6 +650,7 @@ impl ConnectReq {
             self.fps,
             self.bitrate_bps,
         );
+        let target_device_id = grant.as_ref().map(|g| g.target_id.clone());
         UiSessionConfig {
             connect_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 9901)), // grant 存在时被忽略
             password: self.password,
@@ -692,12 +663,17 @@ impl ConnectReq {
             prefer_hardware_decode: self.prefer_hardware_decode,
             clipboard_enabled: self.clipboard_enabled,
             audio_enabled: self.audio_enabled,
+            tools_only: self.tools_only,
+            connection_mode: self.connection_mode,
+            force_relay: self.force_relay
+                || self.connection_mode == rc_client_core::app_prefs::ConnectionMode::TcpRelay,
             relay_grant: grant,
             encrypt_connection,
             mtls_config,
             owner_signer,
             lan_direct_addr: primary_lan_addr,
             lan_direct_addrs: merged_lan_addrs,
+            target_device_id,
             ..UiSessionConfig::default()
         }
     }
@@ -741,22 +717,7 @@ pub(crate) fn normalize_wol_ack_for_ios(mut ack: WolAckResult) -> WolAckResult {
 }
 
 #[cfg(test)]
-pub(crate) fn install_test_signal_for_unit_test(
-    handle: SignalClientHandle,
-) -> Arc<ManagedSignalHandle> {
-    let arc = Arc::new(ManagedSignalHandle::new(handle));
-    let rt = clone_runtime().expect("rc_runtime_init required");
-    let old = {
-        rt.signal
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(Arc::clone(&arc))
-    };
-    if let Some(old) = old {
-        stop_signal_bounded(old);
-    }
-    arc
-}
+pub(crate) use tests::install_test_signal_for_unit_test;
 
 // ── 出站网络代理（进程级全局配置，可在 rc_runtime_init 前调用）──
 
@@ -873,31 +834,39 @@ pub extern "C" fn rc_runtime_connect(json: *const c_char) -> *mut c_char {
             let signal = clone_active_signal(&rt)
                 .ok_or_else(|| FfiError::signal_not_started("信令未启动,请先 rc_signal_start"))?;
 
-            let grant = signal
-                .request_connect_ui_error(
+            let timeout = Duration::from_secs(req.timeout_sec);
+            let grant = if req.force_relay
+                || req.connection_mode == rc_client_core::app_prefs::ConnectionMode::TcpRelay
+            {
+                signal.request_relay_ui_error(&req.target_id, timeout, MOBILE_ERROR_PLATFORM)
+            } else {
+                signal.request_connect_with_options_ui_error(
                     &req.target_id,
-                    Duration::from_secs(req.timeout_sec),
+                    timeout,
+                    false,
+                    Some(req.connection_mode.as_str()),
                     MOBILE_ERROR_PLATFORM,
                 )
-                .map_err(|ui_err| {
-                    let ui_error = normalize_ui_error_for_ios(ui_err);
-                    let kind = ui_error_kind(&ui_error);
-                    let detail = ui_error
-                        .detail
-                        .clone()
-                        .unwrap_or_else(|| ui_error.message.clone());
-                    FfiError::from_ui_error(format!("连接请求: {detail}"), kind, ui_error)
-                })?;
+            }
+            .map_err(|ui_err| {
+                let ui_error = normalize_ui_error_for_ios(ui_err);
+                let kind = ui_error_kind(&ui_error);
+                let detail = ui_error
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| ui_error.message.clone());
+                FfiError::from_ui_error(format!("连接请求: {detail}"), kind, ui_error)
+            })?;
 
-            // mTLS 证书束(加密连接;无本地证书时降级为不加密)
+            // mTLS 证书束(加密连接;外部认证或显式开启加密但无证书时强制拒绝)
             let mtls = build_mtls_bundle_parts(&rt.auth, &rt.cert_manager, &grant.target_id);
-            if rt.external_auth && mtls.is_none() {
+            if (rt.external_auth || req.encrypt_connection == Some(true)) && mtls.is_none() {
                 return Err(FfiError::resolved(
                     codes::PKI_CERT_MISSING,
                     "缺少可信设备证书，已停止连接。请测试服务器连接后重新登录。",
                 ));
             }
-            let encrypt = mtls.is_some();
+            let encrypt = req.encrypt_connection.unwrap_or(mtls.is_some());
 
             // 同账号免密票据签名器
             let owner_signer = grant.owner_grant.as_ref().and_then(|g| {
@@ -908,11 +877,13 @@ pub extern "C" fn rc_runtime_connect(json: *const c_char) -> *mut c_char {
             });
             let is_owner = grant.is_owner_connection;
 
-            let cfg = req.into_ui_config(Some(grant), encrypt, mtls, owner_signer);
+            let mut cfg = req.into_ui_config(Some(grant), encrypt, mtls, owner_signer);
+            cfg.signal_client = Some(signal);
+            let watch_only = cfg.watch_only;
             let handle = SessionHandle::try_spawn(cfg).map_err(|e| {
                 FfiError::resolved(codes::COMMON_UNKNOWN, format!("启动远控会话线程失败: {e}"))
             })?;
-            let id = crate::session::register_session(handle);
+            let id = crate::session::register_session(handle, watch_only, is_owner);
             Ok((id, is_owner))
         })();
         match result {
