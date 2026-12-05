@@ -383,24 +383,26 @@ pub fn register_apple_interface_discoverer() -> bool {
 #[no_mangle]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn rc_net_iface_set_snapshot_json(json: *const c_char) -> i32 {
-    if json.is_null() {
-        return 0;
-    }
-    // SAFETY: 调用方保证 `json` 非空时为合法 NUL 结尾 C 字符串。
-    let Ok(raw) = unsafe { CStr::from_ptr(json) }.to_str() else {
-        return 0;
-    };
-    let Ok(parsed) = parse_network_interfaces_json(raw) else {
-        return 0;
-    };
-    set_network_interfaces_snapshot(parsed);
-    1
+    crate::ffi_guard::catch_unwind_i32(|| {
+        if json.is_null() {
+            return 0;
+        }
+        // SAFETY: 调用方保证 `json` 非空时为合法 NUL 结尾 C 字符串。
+        let Ok(raw) = unsafe { CStr::from_ptr(json) }.to_str() else {
+            return 0;
+        };
+        let Ok(parsed) = parse_network_interfaces_json(raw) else {
+            return 0;
+        };
+        set_network_interfaces_snapshot(parsed);
+        1
+    })
 }
 
 /// C ABI：清除宿主侧推送的网络接口快照，恢复由 `apple-media` 内置 `getifaddrs` 实时枚举。
 #[no_mangle]
 pub extern "C" fn rc_net_iface_clear_snapshot() {
-    clear_network_interfaces_snapshot();
+    crate::ffi_guard::catch_unwind_void(clear_network_interfaces_snapshot);
 }
 
 #[cfg(test)]

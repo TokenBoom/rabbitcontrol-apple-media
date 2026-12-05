@@ -10,10 +10,11 @@ use std::os::raw::c_char;
 
 use rc_client_core::auth_client::AuthClientError;
 use rc_client_core::ui_error::{
-    classify_signal_error, codes, lookup_error_entry, resolve_ui_error, ErrorPlatform, IntoUiError,
-    UiError,
+    classify_signal_error, codes, lookup_error_entry, resolve_ui_error, resolve_wire_alias,
+    ErrorPlatform, IntoUiError, UiError,
 };
 
+use crate::ffi_guard::catch_unwind_json;
 use crate::{read_c_str, to_c_string};
 
 /// 移动端 FFI 固定使用的错误文案平台（确保单测跑在 macOS 宿主上也输出 iOS 覆写文案）。
@@ -116,29 +117,6 @@ impl FfiError {
         Self::resolved(codes::SIGNAL_NOT_STARTED, detail)
     }
 
-    /// 将信令建连/查询错误归因为结构化 iOS `UiError`。
-    pub(crate) fn from_signal_error(message: impl Into<String>, raw_signal_err: &str) -> Self {
-        let ui_error = classify_signal_error_for_ios(raw_signal_err);
-        let kind = if ui_error.code == codes::AUTH_TOKEN_REUSE_DETECTED {
-            "token_reuse"
-        } else if matches!(
-            ui_error.code.as_str(),
-            codes::AUTH_UNAUTHORIZED
-                | codes::AUTH_TOKEN_EXPIRED
-                | codes::AUTH_TOKEN_REVOKED
-                | codes::AUTH_RELOGIN_REQUIRED
-        ) {
-            "unauthorized"
-        } else {
-            "other"
-        };
-        Self {
-            message: message.into(),
-            kind,
-            ui_error: Box::new(ui_error),
-        }
-    }
-
     /// 序列化为前向兼容的错误 JSON 对象：`{"error": "...", "kind": "...", "ui_error": {...}}`。
     pub(crate) fn to_json_value(&self) -> serde_json::Value {
         serde_json::json!({
@@ -177,53 +155,30 @@ pub(crate) fn auth_error_kind(err: &AuthClientError, ui_error: &UiError) -> &'st
     }
 }
 
-/// 将信令通道错误字符串归因为 iOS 平台 [`UiError`]，补充本地校验/未启动/钥匙串令牌过期分支。
+/// 将信令规范错误码、wire alias 或遗留无 `ui_error` 快照错误归因为 iOS 平台 [`UiError`]。
+///
+/// 优先按规范码与 wire alias 查表，不再在移动端 FFI 层做中文文案子串匹配。
 pub(crate) fn classify_signal_error_for_ios(raw: &str) -> UiError {
     let trimmed = raw.trim();
-    if trimmed.contains("请刷新钥匙串登录态") {
+    if let Some(entry) = lookup_error_entry(trimmed) {
         return resolve_ui_error(
-            codes::AUTH_RELOGIN_REQUIRED,
+            entry.code,
             MOBILE_ERROR_PLATFORM,
             &[],
             None,
             Some(trimmed.to_string()),
         );
     }
-    if trimmed.contains("设备码格式无效") {
+    if let Some(canonical) = resolve_wire_alias(trimmed) {
         return resolve_ui_error(
-            codes::VALIDATION_INVALID_INPUT,
+            canonical,
             MOBILE_ERROR_PLATFORM,
             &[],
             None,
             Some(trimmed.to_string()),
         );
     }
-    if trimmed.contains("未启用信令服务器")
-        || trimmed.contains("信令客户端已停止")
-        || trimmed.contains("信令未启动")
-    {
-        return resolve_ui_error(
-            codes::SIGNAL_NOT_STARTED,
-            MOBILE_ERROR_PLATFORM,
-            &[],
-            None,
-            Some(trimmed.to_string()),
-        );
-    }
-    let classified = classify_signal_error(trimmed, MOBILE_ERROR_PLATFORM);
-    if classified.code == codes::NETWORK_UNREACHABLE
-        && (trimmed.contains("获取信令认证令牌失败")
-            || trimmed.contains("刷新失效信令认证令牌失败"))
-    {
-        return resolve_ui_error(
-            codes::AUTH_RELOGIN_REQUIRED,
-            MOBILE_ERROR_PLATFORM,
-            &[],
-            None,
-            Some(trimmed.to_string()),
-        );
-    }
-    classified
+    classify_signal_error(trimmed, MOBILE_ERROR_PLATFORM)
 }
 
 /// 将 `rc-client-core` 按宿主编译平台生成的 `UiError` 归一化为 [`ErrorPlatform::Ios`] 文案。
@@ -248,25 +203,28 @@ pub(crate) fn normalize_ui_error_for_ios(ui: UiError) -> UiError {
 /// - 返回值由 Rust 侧分配，调用方必须经 [`crate::rc_string_free`] 释放。
 #[no_mangle]
 pub extern "C" fn rc_ui_error_resolve(code: *const c_char, detail: *const c_char) -> *mut c_char {
-    let raw_code = read_c_str(code).map(str::trim).unwrap_or("");
-    let effective_code = if raw_code.is_empty() {
-        codes::COMMON_UNKNOWN
-    } else {
-        raw_code
-    };
-    let detail_opt = read_c_str(detail).map(str::to_string);
-    let ui_error = resolve_ui_error(effective_code, MOBILE_ERROR_PLATFORM, &[], None, detail_opt);
-    let json = serde_json::to_string(&ui_error).unwrap_or_else(|_| {
-        let fallback = resolve_ui_error(
-            codes::COMMON_UNKNOWN,
-            MOBILE_ERROR_PLATFORM,
-            &[],
-            None,
-            None,
-        );
-        serde_json::to_string(&fallback).unwrap_or_else(|_| "{}".to_string())
-    });
-    to_c_string(json)
+    catch_unwind_json(|| {
+        let raw_code = read_c_str(code).map(str::trim).unwrap_or("");
+        let effective_code = if raw_code.is_empty() {
+            codes::COMMON_UNKNOWN
+        } else {
+            raw_code
+        };
+        let detail_opt = read_c_str(detail).map(str::to_string);
+        let ui_error =
+            resolve_ui_error(effective_code, MOBILE_ERROR_PLATFORM, &[], None, detail_opt);
+        let json = serde_json::to_string(&ui_error).unwrap_or_else(|_| {
+            let fallback = resolve_ui_error(
+                codes::COMMON_UNKNOWN,
+                MOBILE_ERROR_PLATFORM,
+                &[],
+                None,
+                None,
+            );
+            serde_json::to_string(&fallback).unwrap_or_else(|_| "{}".to_string())
+        });
+        to_c_string(json)
+    })
 }
 
 #[cfg(test)]

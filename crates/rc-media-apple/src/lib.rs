@@ -4,11 +4,12 @@
 //! - `AppleMediaProvider`(rc-pipeline `PlatformMediaProvider`)提供 VT 硬件解码器;
 //! - `AppleMediaHooks`(rc-client-core `ClientPlatformHooks`)提供 `FramePumpRenderer`;
 //! - `FramePumpRenderer` 实现 `Renderer`:每帧 CFRetain 后换入全局槽位,
-//!   客户端经 `rc_apple_media_frame_take` 取走 CVPixelBuffer 指针(所有权转移),
-//!   用 CoreImage/Metal 显示,用完必须调 `rc_apple_media_frame_release`。
+//!   客户端经 `rc_apple_media_frame_take_raw`（推荐，零堆分配）或 `rc_apple_media_frame_take`
+//!   取走 CVPixelBuffer 指针(所有权转移),用 CoreImage/Metal 显示,用毕必须调 `rc_apple_media_frame_release`。
 //!
 //! 限制(v1):全局单帧槽,假定同一时刻只有一路会话。
 
+use std::io::Write;
 use std::os::raw::c_char;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -24,6 +25,7 @@ use rc_types::{Error, Result, Timestamp};
 
 #[cfg(any(target_os = "ios", test))]
 mod clipboard;
+mod ffi_guard;
 pub mod net_iface;
 #[cfg(any(target_os = "ios", test))]
 mod playback;
@@ -60,8 +62,35 @@ extern "C" {
     fn CFRelease(cf: CFTypeRef);
 }
 
+#[cfg(any(target_os = "ios", test))]
 fn to_c_string(s: String) -> *mut c_char {
     match std::ffi::CString::new(s) {
+        Ok(cs) => cs.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+fn empty_json_object_c_string() -> *mut c_char {
+    // 单次 3 字节堆分配，严格由 CString 构造以保持与 rc_apple_media_string_free 完全等价。
+    match std::ffi::CString::from_vec_with_nul(b"{}\0".to_vec()) {
+        Ok(cs) => cs.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+fn format_frame_json_c_string(frame: RcAppleFrame) -> *mut c_char {
+    let mut buf = Vec::with_capacity(96);
+    if write!(
+        &mut buf,
+        r#"{{"ptr":{},"width":{},"height":{},"seq":{}}}"#,
+        frame.ptr, frame.width, frame.height, frame.seq
+    )
+    .is_err()
+    {
+        return empty_json_object_c_string();
+    }
+    buf.push(0);
+    match std::ffi::CString::from_vec_with_nul(buf) {
         Ok(cs) => cs.into_raw(),
         Err(_) => std::ptr::null_mut(),
     }
@@ -74,11 +103,13 @@ fn to_c_string(s: String) -> *mut c_char {
 #[no_mangle]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn rc_apple_media_string_free(ptr: *mut c_char) {
-    if !ptr.is_null() {
-        unsafe {
-            drop(std::ffi::CString::from_raw(ptr));
+    ffi_guard::catch_unwind_void(|| {
+        if !ptr.is_null() {
+            unsafe {
+                drop(std::ffi::CString::from_raw(ptr));
+            }
         }
-    }
+    });
 }
 
 // ── 全局帧槽 ──
@@ -104,9 +135,12 @@ struct FrameSlot {
     height: u32,
     /// 单调递增帧序号,客户端据此避免重复取帧。
     seq: u64,
+    /// 写入该帧的 `FramePumpRenderer` 实例 ID（用于 Drop 时按所有权定向清理，避免误清后续新会话帧）。
+    owner_id: u64,
 }
 
 static HAS_FRAME: AtomicBool = AtomicBool::new(false);
+static NEXT_RENDERER_ID: AtomicU64 = AtomicU64::new(1);
 
 fn frame_slot() -> &'static Mutex<FrameSlot> {
     static SLOT: OnceLock<Mutex<FrameSlot>> = OnceLock::new();
@@ -116,8 +150,28 @@ fn frame_slot() -> &'static Mutex<FrameSlot> {
             width: 0,
             height: 0,
             seq: 0,
+            owner_id: 0,
         })
     })
+}
+
+fn take_frame_from_slot() -> Option<RcAppleFrame> {
+    let mut slot = frame_slot().lock().unwrap_or_else(|e| e.into_inner());
+    if slot.ptr == 0 {
+        HAS_FRAME.store(false, Ordering::Release);
+        return None;
+    }
+    FRAMES_TAKEN.fetch_add(1, Ordering::Relaxed);
+    let f = RcAppleFrame {
+        ptr: slot.ptr as u64,
+        width: slot.width,
+        height: slot.height,
+        seq: slot.seq,
+    };
+    slot.ptr = 0;
+    slot.owner_id = 0;
+    HAS_FRAME.store(false, Ordering::Release);
+    Some(f)
 }
 
 // ── 帧泵渲染器 ──
@@ -125,8 +179,42 @@ fn frame_slot() -> &'static Mutex<FrameSlot> {
 /// 帧泵渲染器:不直接上屏,把每帧 CVPixelBuffer retain 进全局槽,
 /// 由客户端 UI 层(SwiftUI/CoreImage/Metal)取帧显示。
 struct FramePumpRenderer {
+    id: u64,
     #[allow(dead_code)]
     size: (u32, u32),
+}
+
+impl FramePumpRenderer {
+    fn new(size: (u32, u32)) -> Self {
+        Self {
+            id: NEXT_RENDERER_ID.fetch_add(1, Ordering::Relaxed),
+            size,
+        }
+    }
+}
+
+impl Drop for FramePumpRenderer {
+    fn drop(&mut self) {
+        let stale_ptr = {
+            let mut slot = frame_slot().lock().unwrap_or_else(|e| e.into_inner());
+            if slot.ptr != 0 && slot.owner_id == self.id {
+                let ptr = slot.ptr;
+                slot.ptr = 0;
+                slot.owner_id = 0;
+                HAS_FRAME.store(false, Ordering::Release);
+                ptr
+            } else {
+                0
+            }
+        };
+        // 锁外释放残留 CVPixelBuffer，防止 IOSurface 回收阻塞 UI 取帧。
+        if stale_ptr != 0 {
+            #[allow(unsafe_code)]
+            unsafe {
+                CFRelease(stale_ptr as CFTypeRef);
+            }
+        }
+    }
 }
 
 impl Renderer for FramePumpRenderer {
@@ -148,6 +236,7 @@ impl Renderer for FramePumpRenderer {
                         slot.width = frame.width;
                         slot.height = frame.height;
                         slot.seq = slot.seq.wrapping_add(1);
+                        slot.owner_id = self.id;
                         HAS_FRAME.store(true, Ordering::Release);
                         old
                     };
@@ -297,56 +386,72 @@ impl rc_client_core::platform::ClientPlatformHooks for AppleMediaHooks {
         _preallocated: Option<&rc_client_core::platform::PreallocatedRenderSurface>,
     ) -> std::result::Result<rc_client_core::platform::HardwareRendererOutput, String> {
         Ok(rc_client_core::platform::HardwareRendererOutput {
-            renderer: Box::new(FramePumpRenderer {
-                size: (width, height),
-            }),
+            renderer: Box::new(FramePumpRenderer::new((width, height))),
             layer_addr: 0,
             label: "frame-pump",
         })
     }
 }
 
-static REGISTERED: AtomicBool = AtomicBool::new(false);
+/// 进程级初始化结果缓存：
+/// - 并发调用由 `OnceLock::get_or_init` 严格串行化，杜绝竞态提前返回 `1`；
+/// - 首次注册失败时真实缓存 `false` 并恒返回 `0`，彻底消除「先置位后失败、重试假成功」。
+static INIT_RESULT: OnceLock<bool> = OnceLock::new();
 static FRAMES_CVPB: AtomicU64 = AtomicU64::new(0);
 static FRAMES_CPU: AtomicU64 = AtomicU64::new(0);
 static FRAMES_TAKEN: AtomicU64 = AtomicU64::new(0);
+
+fn init_once_with(cell: &OnceLock<bool>, register_fn: impl FnOnce() -> bool) -> i32 {
+    if *cell.get_or_init(register_fn) {
+        1
+    } else {
+        0
+    }
+}
 
 /// 帧链路诊断计数:`{"presented_cvpb":n,"presented_cpu":n,"taken":n}`。
 /// presented_cvpb=0 且 presented_cpu>0 → 解码走了软件兜底(CPU 帧被吞,黑屏根因);
 /// 两者皆 0 → 网络/会话侧无帧到达。
 #[no_mangle]
 pub extern "C" fn rc_apple_media_stats() -> *mut c_char {
-    to_c_string(
-        serde_json::json!({
-            "presented_cvpb": FRAMES_CVPB.load(Ordering::Relaxed),
-            "presented_cpu": FRAMES_CPU.load(Ordering::Relaxed),
-            "taken": FRAMES_TAKEN.load(Ordering::Relaxed),
-        })
-        .to_string(),
-    )
+    ffi_guard::catch_unwind_c_str(|| {
+        let mut buf = Vec::with_capacity(96);
+        let _ = write!(
+            &mut buf,
+            r#"{{"presented_cvpb":{},"presented_cpu":{},"taken":{}}}"#,
+            FRAMES_CVPB.load(Ordering::Relaxed),
+            FRAMES_CPU.load(Ordering::Relaxed),
+            FRAMES_TAKEN.load(Ordering::Relaxed),
+        );
+        buf.push(0);
+        match std::ffi::CString::from_vec_with_nul(buf) {
+            Ok(cs) => cs.into_raw(),
+            Err(_) => empty_json_object_c_string(),
+        }
+    })
 }
 
-/// 注册 Apple 媒体通路(幂等),返回 1 成功。打开会话前必须调用一次。
+/// 注册 Apple 媒体通路(幂等、线程安全),返回 1 成功、0 失败。打开会话前必须调用一次。
 #[no_mangle]
 pub extern "C" fn rc_apple_media_init() -> i32 {
-    if REGISTERED.swap(true, Ordering::SeqCst) {
-        return 1;
-    }
-    let provider_ok = rc_pipeline::register_platform_provider(Arc::new(AppleMediaProvider));
-    #[cfg(target_os = "ios")]
-    {
-        rc_audio::register_audio_provider(Arc::new(PlaybackProvider));
-        clipboard::register();
-    }
-    let _ = net_iface::register_apple_interface_discoverer();
-    let hooks_ok = rc_client_core::platform::register_platform_hooks(Arc::new(AppleMediaHooks));
-    #[cfg(not(test))]
-    let _ = rc_client_core::codec_selector::trigger_default_hardware_caps_probe();
-    if provider_ok && hooks_ok {
-        1
-    } else {
-        0
-    }
+    ffi_guard::catch_unwind_i32(|| {
+        init_once_with(&INIT_RESULT, || {
+            let provider_ok = rc_pipeline::register_platform_provider(Arc::new(AppleMediaProvider));
+            #[cfg(target_os = "ios")]
+            {
+                let _ = rc_audio::register_audio_provider(Arc::new(PlaybackProvider));
+                clipboard::register();
+            }
+            let _ = net_iface::register_apple_interface_discoverer();
+            let hooks_ok =
+                rc_client_core::platform::register_platform_hooks(Arc::new(AppleMediaHooks));
+            #[cfg(not(test))]
+            if provider_ok {
+                let _ = rc_client_core::codec_selector::trigger_default_hardware_caps_probe();
+            }
+            provider_ok && hooks_ok
+        })
+    })
 }
 
 /// 零分配快速取走当前最新帧(所有权转移)。
@@ -359,30 +464,18 @@ pub extern "C" fn rc_apple_media_init() -> i32 {
 #[no_mangle]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn rc_apple_media_frame_take_raw(out: *mut RcAppleFrame) -> bool {
-    if out.is_null() || !HAS_FRAME.load(Ordering::Acquire) {
-        return false;
-    }
-    let taken = {
-        let mut slot = frame_slot().lock().unwrap_or_else(|e| e.into_inner());
-        if slot.ptr == 0 {
-            HAS_FRAME.store(false, Ordering::Release);
+    ffi_guard::catch_unwind_bool(|| {
+        if out.is_null() || !HAS_FRAME.load(Ordering::Acquire) {
             return false;
         }
-        FRAMES_TAKEN.fetch_add(1, Ordering::Relaxed);
-        let f = RcAppleFrame {
-            ptr: slot.ptr as u64,
-            width: slot.width,
-            height: slot.height,
-            seq: slot.seq,
+        let Some(taken) = take_frame_from_slot() else {
+            return false;
         };
-        slot.ptr = 0;
-        HAS_FRAME.store(false, Ordering::Release);
-        f
-    };
-    unsafe {
-        out.write(taken);
-    }
-    true
+        unsafe {
+            out.write(taken);
+        }
+        true
+    })
 }
 
 /// 取走当前最新帧(所有权转移)。返回:
@@ -393,27 +486,15 @@ pub unsafe extern "C" fn rc_apple_media_frame_take_raw(out: *mut RcAppleFrame) -
 /// 返回的字符串用毕调 `rc_apple_media_string_free`。
 #[no_mangle]
 pub extern "C" fn rc_apple_media_frame_take() -> *mut c_char {
-    if !HAS_FRAME.load(Ordering::Acquire) {
-        return to_c_string("{}".to_string());
-    }
-    let out = {
-        let mut slot = frame_slot().lock().unwrap_or_else(|e| e.into_inner());
-        if slot.ptr == 0 {
-            HAS_FRAME.store(false, Ordering::Release);
-            return to_c_string("{}".to_string());
+    ffi_guard::catch_unwind_c_str(|| {
+        if !HAS_FRAME.load(Ordering::Acquire) {
+            return empty_json_object_c_string();
         }
-        FRAMES_TAKEN.fetch_add(1, Ordering::Relaxed);
-        let taken = serde_json::json!({
-            "ptr": slot.ptr,
-            "width": slot.width,
-            "height": slot.height,
-            "seq": slot.seq,
-        });
-        slot.ptr = 0;
-        HAS_FRAME.store(false, Ordering::Release);
-        taken
-    };
-    to_c_string(out.to_string())
+        match take_frame_from_slot() {
+            Some(frame) => format_frame_json_c_string(frame),
+            None => empty_json_object_c_string(),
+        }
+    })
 }
 
 /// 释放一帧 CVPixelBuffer(`rc_apple_media_frame_take` / `rc_apple_media_frame_take_raw` 取走的帧用毕必须调用)。
@@ -424,110 +505,15 @@ pub extern "C" fn rc_apple_media_frame_take() -> *mut c_char {
 #[no_mangle]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn rc_apple_media_frame_release(ptr: u64) {
-    if ptr != 0 {
-        unsafe {
-            CFRelease(ptr as CFTypeRef);
+    ffi_guard::catch_unwind_void(|| {
+        if ptr != 0 {
+            unsafe {
+                CFRelease(ptr as CFTypeRef);
+            }
         }
-    }
+    });
 }
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn init_is_idempotent() {
-        assert_eq!(super::rc_apple_media_init(), 1);
-        assert_eq!(super::rc_apple_media_init(), 1);
-    }
-
-    #[test]
-    fn frame_take_empty_returns_empty_object() {
-        // 测试进程内槽位可能已被其他测试污染,仅校验返回非空合法 JSON。
-        let ptr = super::rc_apple_media_frame_take();
-        assert!(!ptr.is_null());
-        let s = unsafe { std::ffi::CStr::from_ptr(ptr) }
-            .to_str()
-            .unwrap()
-            .to_string();
-        let _: serde_json::Value = serde_json::from_str(&s).unwrap();
-        unsafe { super::rc_apple_media_string_free(ptr) };
-    }
-
-    #[test]
-    fn frame_take_raw_handles_null_and_empty() {
-        unsafe {
-            assert!(!super::rc_apple_media_frame_take_raw(std::ptr::null_mut()));
-            let mut out = super::RcAppleFrame::default();
-            // 先排空可能存在的残留，再断言空槽返回 false。
-            while super::rc_apple_media_frame_take_raw(&mut out) {
-                super::rc_apple_media_frame_release(out.ptr);
-            }
-            assert!(!super::rc_apple_media_frame_take_raw(&mut out));
-        }
-    }
-
-    #[test]
-    fn asymmetric_capabilities_and_av1_decoder_factory() {
-        use super::*;
-        let provider = AppleMediaProvider;
-
-        // 纯主控端不虚报编码能力（特别不虚报 AV1 硬编）。
-        let enc_caps = provider.encode_capabilities();
-        assert!(
-            enc_caps.is_empty(),
-            "iOS/Apple 纯主控媒体提供者不应虚报硬件编码能力，实际 {enc_caps:?}"
-        );
-
-        let dec_caps = provider.decode_capabilities();
-        assert!(
-            dec_caps
-                .iter()
-                .any(|c| c.codec == Codec::H264 && c.hardware),
-            "解码能力必须包含 H.264 硬解"
-        );
-        if provider.supports_hevc() {
-            assert!(
-                dec_caps
-                    .iter()
-                    .any(|c| c.codec == Codec::Hevc && c.hardware),
-                "支持 HEVC 时解码能力必须包含 HEVC 硬解"
-            );
-        }
-        let av1_cap = dec_caps.iter().find(|c| c.codec == Codec::Av1);
-        if provider.supports_av1_decode() {
-            let cap = av1_cap.expect("支持 AV1 硬解时必须上报 AV1 解码能力");
-            assert!(cap.hardware);
-            assert!(cap.screen_content_tools);
-        } else {
-            assert!(
-                av1_cap.is_none(),
-                "不支持 AV1 硬解的设备（如 M1/M2）不得上报 AV1 解码能力"
-            );
-        }
-
-        // create_decoder 校验：H.264 正常创建；AV1 依据本机硬件探测决定成功或明确报 Error::Decoder。
-        let h264_res = provider.create_decoder(&PipelineConfig {
-            codec: Codec::H264,
-            ..PipelineConfig::default()
-        });
-        assert!(h264_res.is_ok());
-
-        let av1_res = provider.create_decoder(&PipelineConfig {
-            codec: Codec::Av1,
-            ..PipelineConfig::default()
-        });
-        if provider.supports_av1_decode() {
-            assert!(av1_res.is_ok());
-        } else {
-            assert!(matches!(av1_res, Err(Error::Decoder(_))));
-        }
-    }
-
-    #[test]
-    fn apple_media_hooks_resolve_system_proxy_returns_valid_or_none() {
-        use rc_client_core::platform::ClientPlatformHooks;
-        let hooks = super::AppleMediaHooks;
-        if let Some(cfg) = hooks.resolve_system_proxy() {
-            assert!(cfg.validate().is_ok());
-        }
-    }
-}
+#[path = "lib_tests.rs"]
+mod tests;

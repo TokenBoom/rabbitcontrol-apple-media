@@ -17,10 +17,13 @@ use rc_client_core::lan_discovery::{ExternalLanPeer, LanDiscoveryConfig, LanDisc
 use serde::Deserialize;
 
 pub mod auth;
+pub(crate) mod ffi_guard;
 pub mod runtime;
 pub mod session;
 pub mod tools;
 pub mod ui_error;
+
+use crate::ffi_guard::{catch_unwind_i32, catch_unwind_json, catch_unwind_void};
 
 pub use runtime::{
     rc_proxy_set_config_json, rc_signal_request_wol, rc_signal_wol_capable_snapshot_json,
@@ -31,7 +34,7 @@ pub use ui_error::rc_ui_error_resolve;
 /// 返回核心库版本字符串(调用方负责用 `rc_string_free` 释放)。
 #[no_mangle]
 pub extern "C" fn rc_core_version() -> *mut c_char {
-    to_c_string(rc_client_core::version::core_version().to_string())
+    catch_unwind_json(|| to_c_string(rc_client_core::version::core_version().to_string()))
 }
 
 /// 返回核心库完整构建与协议版本元数据 JSON 字符串(调用方负责用 `rc_string_free` 释放)。
@@ -41,8 +44,10 @@ pub extern "C" fn rc_core_version() -> *mut c_char {
 /// `punchVersion` / `beaconVersion` / `abiVersion`。
 #[no_mangle]
 pub extern "C" fn rc_core_build_info_json() -> *mut c_char {
-    let info = rc_client_core::version::core_build_info();
-    to_c_string(serde_json::to_string(&info).unwrap_or_else(|_| "{}".to_string()))
+    catch_unwind_json(|| {
+        let info = rc_client_core::version::core_build_info();
+        to_c_string(serde_json::to_string(&info).unwrap_or_else(|_| "{}".to_string()))
+    })
 }
 
 /// 释放 Rust 侧分配的字符串。传入空指针安全无操作。
@@ -51,12 +56,14 @@ pub extern "C" fn rc_core_build_info_json() -> *mut c_char {
 /// `ptr` 必须为本 crate 函数返回的字符串指针,且只能释放一次。
 #[no_mangle]
 pub unsafe extern "C" fn rc_string_free(ptr: *mut c_char) {
-    if ptr.is_null() {
-        return;
-    }
-    unsafe {
-        drop(CString::from_raw(ptr));
-    }
+    catch_unwind_void(|| {
+        if ptr.is_null() {
+            return;
+        }
+        unsafe {
+            drop(CString::from_raw(ptr));
+        }
+    });
 }
 
 fn to_c_string(s: String) -> *mut c_char {
@@ -119,19 +126,21 @@ pub(crate) fn lookup_discovered_lan_addrs(device_id: &str) -> Vec<SocketAddr> {
 /// (`NWBrowser` + `dnssd`) 外部注入接口使用。返回 1=已启动,0=参数非法。
 #[no_mangle]
 pub extern "C" fn rc_lan_discovery_start(instance_id: u64, device_name: *const c_char) -> i32 {
-    let Some(name) = read_c_str(device_name) else {
-        return 0;
-    };
-    let mut guard = lock_lan();
-    if guard.is_some() {
-        return 1;
-    }
-    *guard = Some(LanDiscoveryHandle::spawn_with_config(
-        instance_id,
-        name.to_string(),
-        default_lan_config_for_target(),
-    ));
-    1
+    catch_unwind_i32(|| {
+        let Some(name) = read_c_str(device_name) else {
+            return 0;
+        };
+        let mut guard = lock_lan();
+        if guard.is_some() {
+            return 1;
+        }
+        *guard = Some(LanDiscoveryHandle::spawn_with_config(
+            instance_id,
+            name.to_string(),
+            default_lan_config_for_target(),
+        ));
+        1
+    })
 }
 
 #[derive(Deserialize)]
@@ -148,6 +157,8 @@ struct LanStartOptionsReq {
 
 #[cfg(test)]
 pub(crate) static LAN_TEST_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(test)]
+pub(crate) static RUNTIME_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -180,53 +191,57 @@ struct ExternalLanPeerWire {
 /// `LanDiscoveryConfig::passive_only()`（忽略 JSON 中开启多播/内置 mDNS 的请求）。返回 1=成功,0=参数非法。
 #[no_mangle]
 pub extern "C" fn rc_lan_discovery_start_with_options(json: *const c_char) -> i32 {
-    let Some(raw) = read_c_str(json) else {
-        return 0;
-    };
-    let Ok(req) = serde_json::from_str::<LanStartOptionsReq>(raw) else {
-        return 0;
-    };
-    let mut guard = lock_lan();
-    if guard.is_some() {
-        return 1;
-    }
-    #[cfg(target_os = "ios")]
-    let cfg = {
-        let _ = (
-            req.enable_multicast,
-            req.enable_mdns,
-            req.enable_active_probe,
-        );
-        LanDiscoveryConfig::passive_only()
-    };
-    #[cfg(not(target_os = "ios"))]
-    let cfg = {
-        let defaults = default_lan_config_for_target();
-        LanDiscoveryConfig {
-            enable_legacy_multicast: req
-                .enable_multicast
-                .unwrap_or(defaults.enable_legacy_multicast),
-            enable_mdns: req.enable_mdns.unwrap_or(defaults.enable_mdns),
-            enable_active_probe: req
-                .enable_active_probe
-                .unwrap_or(defaults.enable_active_probe),
+    catch_unwind_i32(|| {
+        let Some(raw) = read_c_str(json) else {
+            return 0;
+        };
+        let Ok(req) = serde_json::from_str::<LanStartOptionsReq>(raw) else {
+            return 0;
+        };
+        let mut guard = lock_lan();
+        if guard.is_some() {
+            return 1;
         }
-    };
-    *guard = Some(LanDiscoveryHandle::spawn_with_config(
-        req.instance_id,
-        req.device_name,
-        cfg,
-    ));
-    1
+        #[cfg(target_os = "ios")]
+        let cfg = {
+            let _ = (
+                req.enable_multicast,
+                req.enable_mdns,
+                req.enable_active_probe,
+            );
+            LanDiscoveryConfig::passive_only()
+        };
+        #[cfg(not(target_os = "ios"))]
+        let cfg = {
+            let defaults = default_lan_config_for_target();
+            LanDiscoveryConfig {
+                enable_legacy_multicast: req
+                    .enable_multicast
+                    .unwrap_or(defaults.enable_legacy_multicast),
+                enable_mdns: req.enable_mdns.unwrap_or(defaults.enable_mdns),
+                enable_active_probe: req
+                    .enable_active_probe
+                    .unwrap_or(defaults.enable_active_probe),
+            }
+        };
+        *guard = Some(LanDiscoveryHandle::spawn_with_config(
+            req.instance_id,
+            req.device_name,
+            cfg,
+        ));
+        1
+    })
 }
 
 /// 停止局域网发现实例(幂等)。先摘除句柄释放全局锁再停止后台线程，杜绝持锁阻塞与潜在 AB-BA 死锁。
 #[no_mangle]
 pub extern "C" fn rc_lan_discovery_stop() {
-    let handle = lock_lan().take();
-    if let Some(mut handle) = handle {
-        handle.stop();
-    }
+    catch_unwind_void(|| {
+        let handle = lock_lan().take();
+        if let Some(mut handle) = handle {
+            handle.stop();
+        }
+    });
 }
 
 /// 注入或刷新一条由宿主原生框架(如 iOS `NWBrowser` + `dnssd`)解析得到的局域网在线节点。
@@ -236,62 +251,70 @@ pub extern "C" fn rc_lan_discovery_stop() {
 /// 事件常驻租约不受 6s 多播心跳 TTL 淘汰;返回 1=已写入,0=未启动/参数非法/无合法地址。
 #[no_mangle]
 pub extern "C" fn rc_lan_upsert_external_peer(json: *const c_char) -> i32 {
-    let Some(raw) = read_c_str(json) else {
-        return 0;
-    };
-    let Ok(wire) = serde_json::from_str::<ExternalLanPeerWire>(raw) else {
-        return 0;
-    };
-    let peer = ExternalLanPeer {
-        instance_id: wire.instance_id,
-        name: wire.name,
-        addr: wire.addr,
-        addrs: wire.addrs,
-        requires_password: wire.requires_password,
-        device_id: wire.device_id,
-    };
-    let guard = lock_lan();
-    let Some(handle) = guard.as_ref() else {
-        return 0;
-    };
-    if handle.upsert_external_peer(peer) {
-        1
-    } else {
-        0
-    }
+    catch_unwind_i32(|| {
+        let Some(raw) = read_c_str(json) else {
+            return 0;
+        };
+        let Ok(wire) = serde_json::from_str::<ExternalLanPeerWire>(raw) else {
+            return 0;
+        };
+        let peer = ExternalLanPeer {
+            instance_id: wire.instance_id,
+            name: wire.name,
+            addr: wire.addr,
+            addrs: wire.addrs,
+            requires_password: wire.requires_password,
+            device_id: wire.device_id,
+        };
+        let guard = lock_lan();
+        let Some(handle) = guard.as_ref() else {
+            return 0;
+        };
+        if handle.upsert_external_peer(peer) {
+            1
+        } else {
+            0
+        }
+    })
 }
 
 /// 摘除一条由宿主外部注入的局域网节点(收到 Bonjour Goodbye / `NWBrowser` Remove 时调用)。
 #[no_mangle]
 pub extern "C" fn rc_lan_remove_external_peer(instance_id: u64) {
-    let guard = lock_lan();
-    if let Some(handle) = guard.as_ref() {
-        handle.remove_external_peer(instance_id);
-    }
+    catch_unwind_void(|| {
+        let guard = lock_lan();
+        if let Some(handle) = guard.as_ref() {
+            handle.remove_external_peer(instance_id);
+        }
+    });
 }
 
 /// 切网后清空局域网发现缓存并刷新全部活跃通道(幂等)。
 #[no_mangle]
 pub extern "C" fn rc_lan_clear_and_refresh() {
-    let guard = lock_lan();
-    if let Some(handle) = guard.as_ref() {
-        handle.clear_and_refresh();
-    }
+    catch_unwind_void(|| {
+        let guard = lock_lan();
+        if let Some(handle) = guard.as_ref() {
+            handle.clear_and_refresh();
+        }
+    });
 }
 
 /// 按 9 位设备码查询全部已发现的局域网候选直连地址,返回排序去重后的 JSON 字符串数组 `["ip:port", ...]`。
 /// 调用方必须用 `rc_string_free` 释放返回字符串。
 #[no_mangle]
 pub extern "C" fn rc_lan_lookup_addrs_json(device_id: *const c_char) -> *mut c_char {
-    let addrs: Vec<String> = read_c_str(device_id)
-        .map(|did| {
-            lookup_discovered_lan_addrs(did)
-                .into_iter()
-                .map(|a| a.to_string())
-                .collect()
-        })
-        .unwrap_or_default();
-    to_c_string(serde_json::to_string(&addrs).unwrap_or_else(|_| "[]".to_string()))
+    catch_unwind_json(|| {
+        let addrs: Vec<String> = read_c_str(device_id)
+            .map(|did| {
+                lookup_discovered_lan_addrs(did)
+                    .into_iter()
+                    .map(|a| a.to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        to_c_string(serde_json::to_string(&addrs).unwrap_or_else(|_| "[]".to_string()))
+    })
 }
 
 /// 获取当前在线局域网节点快照,JSON 数组字符串(字段与 `LanPeer` 一致:
@@ -299,11 +322,13 @@ pub extern "C" fn rc_lan_lookup_addrs_json(device_id: *const c_char) -> *mut c_c
 /// 未启动发现时返回空数组 `[]`。调用方负责释放字符串。
 #[no_mangle]
 pub extern "C" fn rc_lan_peers_json() -> *mut c_char {
-    let peers = {
-        let guard = lock_lan();
-        guard.as_ref().map(|h| h.peers()).unwrap_or_default()
-    };
-    to_c_string(serde_json::to_string(&peers).unwrap_or_else(|_| "[]".to_string()))
+    catch_unwind_json(|| {
+        let peers = {
+            let guard = lock_lan();
+            guard.as_ref().map(|h| h.peers()).unwrap_or_default()
+        };
+        to_c_string(serde_json::to_string(&peers).unwrap_or_else(|_| "[]".to_string()))
+    })
 }
 
 #[cfg(test)]

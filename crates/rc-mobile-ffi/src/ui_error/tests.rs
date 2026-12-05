@@ -254,6 +254,9 @@ fn auth_error_envelope_preserves_legacy_fields_and_attaches_ios_ui_error() {
 
 #[test]
 fn runtime_and_signal_error_envelopes_and_snapshot_normalization() {
+    let _rt_guard = crate::RUNTIME_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let v_init_null = take_json(rc_runtime_init(std::ptr::null()));
     let (_, kind, ui) = assert_error_envelope(&v_init_null);
     assert_eq!(kind, "other");
@@ -269,18 +272,11 @@ fn runtime_and_signal_error_envelopes_and_snapshot_normalization() {
         ui.code == codes::SERVICE_RUNTIME_NOT_INITIALIZED || ui.code == codes::SIGNAL_NOT_STARTED
     );
 
-    let sig_err = FfiError::from_signal_error("连接请求: peer_offline", "peer_offline");
-    let sig_val = sig_err.to_json_value();
-    let (_, kind, ui) = assert_error_envelope(&sig_val);
-    assert_eq!(kind, "other");
-    assert_eq!(ui.code, codes::SIGNAL_PEER_OFFLINE);
+    let sig_ui = classify_signal_error_for_ios("peer_offline");
+    assert_eq!(sig_ui.code, codes::SIGNAL_PEER_OFFLINE);
 
-    let bad_id_err = FfiError::from_signal_error(
-        "连接请求: 目标设备码格式无效，请输入 9 位数字设备码",
-        "目标设备码格式无效，请输入 9 位数字设备码",
-    );
-    let (_, _, ui) = assert_error_envelope(&bad_id_err.to_json_value());
-    assert_eq!(ui.code, codes::VALIDATION_INVALID_INPUT);
+    let auth_ui = classify_signal_error_for_ios(codes::AUTH_RELOGIN_REQUIRED);
+    assert_eq!(auth_ui.code, codes::AUTH_RELOGIN_REQUIRED);
 
     // ServerStatusSnapshot: macOS ui_error is normalized to iOS copy
     let mac_ui = resolve_ui_error(
@@ -331,50 +327,39 @@ fn runtime_and_signal_error_envelopes_and_snapshot_normalization() {
         .expect("error_message should produce ui_error");
     assert_eq!(legacy_ui.code, codes::SIGNAL_PEER_OFFLINE);
 
-    // ServerStatusSnapshot: iOS Keychain expired token misclassified upstream as network.unreachable
-    // must be refined to auth.relogin_required
-    for msg in [
-        "获取信令认证令牌失败：请刷新钥匙串登录态",
-        "刷新失效信令认证令牌失败：请刷新钥匙串登录态",
-        "获取信令认证令牌失败：本地令牌已失效",
-    ] {
-        let fallback_net = resolve_ui_error(
-            codes::NETWORK_UNREACHABLE,
-            ErrorPlatform::Ios,
-            &[],
-            None,
-            Some(msg.to_string()),
-        );
-        let snap_keychain = ServerStatusSnapshot {
-            enabled: true,
-            server_host: "127.0.0.1".to_string(),
-            signal_port: 21116,
-            relay_port: 21117,
-            state: ServerConnectionState::Error,
-            device_id: None,
-            device_id_formatted: None,
-            error_message: Some(msg.to_string()),
-            ui_error: Some(fallback_net),
-            signal_addr: None,
-            relay_addr: None,
-            revision: 3,
-        };
-        let refined = normalize_server_status_for_ios(snap_keychain);
-        let refined_ui = refined
-            .ui_error
-            .expect("keychain token error must produce ui_error");
-        assert_eq!(
-            refined_ui.code,
-            codes::AUTH_RELOGIN_REQUIRED,
-            "unexpected code for '{msg}'"
-        );
-    }
+    // ServerStatusSnapshot: structured AUTH_RELOGIN_REQUIRED ui_error from core AuthTokenFailed
+    // is preserved and normalized to iOS copy without matching Chinese substrings
+    let relogin_ui = resolve_ui_error(
+        codes::AUTH_RELOGIN_REQUIRED,
+        ErrorPlatform::Macos,
+        &[],
+        None,
+        Some("token expired".to_string()),
+    );
+    let snap_relogin = ServerStatusSnapshot {
+        enabled: true,
+        server_host: "127.0.0.1".to_string(),
+        signal_port: 21116,
+        relay_port: 21117,
+        state: ServerConnectionState::Error,
+        device_id: None,
+        device_id_formatted: None,
+        error_message: Some("token expired".to_string()),
+        ui_error: Some(relogin_ui),
+        signal_addr: None,
+        relay_addr: None,
+        revision: 3,
+    };
+    let normalized_relogin = normalize_server_status_for_ios(snap_relogin);
+    let relogin_out = normalized_relogin
+        .ui_error
+        .expect("structured auth error must remain populated");
+    assert_eq!(relogin_out.code, codes::AUTH_RELOGIN_REQUIRED);
 
-    // More specific signal error inside token refresh message must not be downgraded
-    let token_reuse_refresh =
-        classify_signal_error_for_ios("刷新失效信令认证令牌失败：token_reuse_detected");
-    assert_eq!(token_reuse_refresh.code, codes::AUTH_TOKEN_REUSE_DETECTED);
-    assert!(token_reuse_refresh.suggestion.contains("钥匙串"));
+    // Wire alias token_reuse_detected resolves directly with iOS Keychain override
+    let token_reuse = classify_signal_error_for_ios("token_reuse_detected");
+    assert_eq!(token_reuse.code, codes::AUTH_TOKEN_REUSE_DETECTED);
+    assert!(token_reuse.suggestion.contains("钥匙串"));
 
     // Whitespace-only error_message with ui_error=None must remain None
     let snap_blank = ServerStatusSnapshot {
@@ -615,6 +600,9 @@ fn take_raw(ptr: *mut c_char) -> String {
 
 #[test]
 fn rc_proxy_set_config_json_valid_invalid_null_and_password_redaction() {
+    let _rt_guard = crate::RUNTIME_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     use rc_client_core::proxy::{active_proxy_config, ProxyMode, ProxyProtocol};
 
     // 1) Null & non-UTF-8 inputs -> validation.invalid_json
@@ -724,6 +712,9 @@ fn rc_proxy_set_config_json_valid_invalid_null_and_password_redaction() {
 
 #[test]
 fn rc_signal_wol_ffi_and_capable_snapshot_behave_safely() {
+    let _rt_guard = crate::RUNTIME_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     use rc_client_core::signal_client::WolAckResult;
 
     // 1) Null / non-UTF-8 / blank target_device_id -> validation.invalid_input
@@ -833,6 +824,9 @@ fn rc_signal_wol_ffi_and_capable_snapshot_behave_safely() {
 
 #[test]
 fn proxy_change_triggers_signal_reconnect_and_signal_stop_stops_held_arc() {
+    let _rt_guard = crate::RUNTIME_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -959,4 +953,23 @@ fn proxy_change_triggers_signal_reconnect_and_signal_stop_stops_held_arc() {
     stop_listener.store(true, Ordering::Release);
     let _ = listener_thread.join();
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn ffi_guard_converts_internal_panics_into_safe_error_values_without_unwinding() {
+    use crate::ffi_guard::{catch_unwind_i32, catch_unwind_json, catch_unwind_void};
+
+    let panicked_json = take_json(catch_unwind_json(|| {
+        panic!("simulated ffi panic");
+    }));
+    let (err_msg, kind, ui) = assert_error_envelope(&panicked_json);
+    assert!(err_msg.contains("simulated ffi panic"));
+    assert_eq!(kind, "other");
+    assert_eq!(ui.code, codes::COMMON_UNKNOWN);
+
+    assert_eq!(
+        catch_unwind_i32(|| -> i32 { panic!("simulated i32 panic") }),
+        0
+    );
+    catch_unwind_void(|| panic!("simulated void panic"));
 }

@@ -150,6 +150,12 @@ impl PlaybackShared {
         }
     }
 
+    /// 返回当前空闲缓冲槽数量（供 `push_frame` 整帧原子容量判定，避免半帧截断）。
+    #[inline]
+    fn free_count(&self) -> usize {
+        self.free_mask.load(Ordering::Acquire).count_ones() as usize
+    }
+
     /// 弹出一个空闲缓冲索引；若 4 个缓冲全部在途则返回 `None`。
     #[inline]
     fn pop_free_buffer(&self) -> Option<usize> {
@@ -378,20 +384,35 @@ impl AudioPlayer for AppleAudioPlayer {
             return Ok(());
         }
 
-        let bytes_per_frame = std::mem::size_of::<i16>() * usize::from(self.channels);
-        let max_samples_per_buf = self.buffer_capacity_bytes / std::mem::size_of::<i16>();
-        let aligned_chunk_samples =
-            (max_samples_per_buf / usize::from(self.channels)).max(1) * usize::from(self.channels);
+        let ch = usize::from(self.channels);
+        let aligned_samples = (frame.samples.len() / ch) * ch;
+        if aligned_samples == 0 {
+            return Ok(());
+        }
+        let samples = &frame.samples[..aligned_samples];
 
-        for chunk in frame.samples.chunks(aligned_chunk_samples) {
+        let bytes_per_frame = std::mem::size_of::<i16>() * ch;
+        let max_samples_per_buf = self.buffer_capacity_bytes / std::mem::size_of::<i16>();
+        let aligned_chunk_samples = (max_samples_per_buf / ch).max(1) * ch;
+        let chunks_needed = samples.len().div_ceil(aligned_chunk_samples);
+
+        // 整帧原子容量判定：只有 `&mut self` 会清位、回调只会置位，因此
+        // `free_count() >= chunks_needed` 保证后续全部 chunk 都能入队；
+        // 不足时直接整帧丢弃，绝不入队前半帧、丢弃后半帧导致音频爆音截断。
+        if chunks_needed > BUFFER_COUNT || self.shared.free_count() < chunks_needed {
+            return Ok(());
+        }
+
+        let mut enqueued_any = false;
+        for chunk in samples.chunks(aligned_chunk_samples) {
             let Some(buf_idx) = self.pop_free_buffer() else {
-                // 全部 4 个缓冲都在播放中：直接丢弃以控制排队延迟上界，绝不阻塞调用线程。
-                return Ok(());
+                // 理论不可达（前面已原子校验 free_count >= chunks_needed），仍做防御性返回。
+                break;
             };
             let buf_ptr = self.buffers[buf_idx];
             let byte_len = std::mem::size_of_val(chunk);
 
-            // SAFETY: `buf_idx` 已从 `free_indices` 独占弹出，当前不在 AudioQueue 队列中；
+            // SAFETY: `buf_idx` 已从 `free_mask` 独占弹出，当前不在 AudioQueue 队列中；
             // `buf_ptr` 有效，检查 `m_audio_data` 非空并按 `bytes_per_frame` 向下对齐后再拷贝，
             // 且 `chunk` 指向有效的本地 `i16` 切片。
             let copy_result: Result<usize, String> = unsafe {
@@ -423,7 +444,7 @@ impl AudioPlayer for AppleAudioPlayer {
                 }
                 Ok(0) => {
                     self.return_free_buffer(buf_idx);
-                    return Ok(());
+                    continue;
                 }
                 Ok(_) => {}
             }
@@ -437,20 +458,21 @@ impl AudioPlayer for AppleAudioPlayer {
                     "AudioQueueEnqueueBuffer failed: OSStatus={enqueue_status}"
                 ));
             }
+            enqueued_any = true;
+        }
 
-            if !self.started {
-                // SAFETY: `self.queue` 有效，`in_start_time = null` 表示立即开始播放。
-                let start_status = unsafe { raw::AudioQueueStart(self.queue, ptr::null()) };
-                if start_status != 0 {
-                    // 启动失败：立即重置队列，将已入队缓冲归还 `free_mask`，避免后续陷入静默 `Ok(())`。
-                    // SAFETY: `self.queue` 有效，`AudioQueueReset` 冲刷在途缓冲并经回调归还。
-                    unsafe {
-                        let _ = raw::AudioQueueReset(self.queue);
-                    }
-                    return Err(format!("AudioQueueStart failed: OSStatus={start_status}"));
+        if enqueued_any && !self.started {
+            // SAFETY: `self.queue` 有效，`in_start_time = null` 表示立即开始播放。
+            let start_status = unsafe { raw::AudioQueueStart(self.queue, ptr::null()) };
+            if start_status != 0 {
+                // 启动失败：立即重置队列，将全部已入队缓冲归还 `free_mask`，避免后续陷入静默 `Ok(())`。
+                // SAFETY: `self.queue` 有效，`AudioQueueReset` 冲刷在途缓冲并经回调归还。
+                unsafe {
+                    let _ = raw::AudioQueueReset(self.queue);
                 }
-                self.started = true;
+                return Err(format!("AudioQueueStart failed: OSStatus={start_status}"));
             }
+            self.started = true;
         }
 
         Ok(())
@@ -483,76 +505,5 @@ impl Drop for AppleAudioPlayer {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use rc_audio::codec::{DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE, SAMPLES_PER_CHANNEL_20MS};
-
-    #[test]
-    fn rejects_invalid_player_parameters() {
-        assert!(AppleAudioPlayer::new(0, 2).is_err());
-        assert!(AppleAudioPlayer::new(4_000, 2).is_err());
-        assert!(AppleAudioPlayer::new(MIN_AUDIO_SAMPLE_RATE - 1, 2).is_err());
-        assert!(AppleAudioPlayer::new(MAX_AUDIO_SAMPLE_RATE + 1, 2).is_err());
-        assert!(AppleAudioPlayer::new(u32::MAX, 2).is_err());
-        assert!(AppleAudioPlayer::new(48_000, 0).is_err());
-        assert!(AppleAudioPlayer::new(48_000, 3).is_err());
-    }
-
-    #[test]
-    fn audio_queue_player_push_silence_mute_and_clean_drop() {
-        // 在无音频硬件的极简 CI 环境下，AudioQueueNewOutput / AudioQueueStart 可能返回错误；
-        // 有音频输出设备的 macOS 主机上会完整验证建队、推送静音帧、静音切换、满池不阻塞与干净 Drop。
-        let Ok(mut player) = AppleAudioPlayer::new(DEFAULT_SAMPLE_RATE, DEFAULT_CHANNELS) else {
-            return;
-        };
-        assert!(!player.is_muted());
-        player.set_muted(true);
-        assert!(player.is_muted());
-
-        let silence = PcmFrame {
-            sample_rate: DEFAULT_SAMPLE_RATE,
-            channels: DEFAULT_CHANNELS,
-            timestamp_us: 0,
-            samples: vec![0i16; SAMPLES_PER_CHANNEL_20MS * usize::from(DEFAULT_CHANNELS)],
-        };
-
-        // 连续推送 6 帧（超过 4 缓冲池深度），验证满池丢弃不阻塞。
-        for i in 0..6u32 {
-            let mut f = silence.clone();
-            f.timestamp_us = i * 20_000;
-            if let Err(err) = player.push_frame(&f) {
-                // 无物理/虚拟音频设备的无头环境在 AudioQueueStart 时可能报错，跳过硬件启动断言。
-                if err.contains("AudioQueueStart") {
-                    return;
-                }
-                panic!("unexpected AudioQueue push_frame error: {err}");
-            }
-        }
-
-        player.set_muted(false);
-        assert!(!player.is_muted());
-        player.stop();
-        assert!(player.push_frame(&silence).is_err());
-    }
-
-    #[test]
-    fn playback_shared_lock_free_mask_tracks_free_and_disposed_slots() {
-        let shared = PlaybackShared::new();
-        let mut taken = Vec::new();
-        while let Some(idx) = shared.pop_free_buffer() {
-            taken.push(idx);
-        }
-        assert_eq!(taken, vec![0, 1, 2, 3]);
-        assert!(shared.pop_free_buffer().is_none());
-
-        // Return slot 2 via lock-free return path.
-        shared.return_free_buffer(2);
-        assert_eq!(shared.pop_free_buffer(), Some(2));
-        assert!(shared.pop_free_buffer().is_none());
-
-        // Once disposed, returns become no-ops.
-        shared.disposed.store(true, Ordering::Release);
-        shared.return_free_buffer(1);
-        assert!(shared.pop_free_buffer().is_none());
-    }
-}
+#[path = "playback_tests.rs"]
+mod tests;
