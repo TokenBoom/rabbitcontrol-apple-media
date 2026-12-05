@@ -222,13 +222,13 @@ fn parses_10bit_timing_multi_op_and_initial_delay_av1c() {
     bw.write_bit(1); // film_grain_params_present
     let payload = bw.finish_with_trailing_bits();
 
-    // 测试无 size_field 的 OBU 被 build_av1c 自动规范化为 has_size_field = 1。
-    let unsized_obu = wrap_obu(OBU_SEQUENCE_HEADER, false, &payload);
+    // Low Overhead Bitstream Format 要求所有 OBU 携带 obu_has_size_field = 1。
+    let sized_obu = wrap_obu(OBU_SEQUENCE_HEADER, true, &payload);
     let mut obus = Vec::new();
-    parse_obus_into(&unsized_obu, &mut obus).expect("unsized trailing OBU");
-    assert!(!obus[0].has_size_field);
+    parse_obus_into(&sized_obu, &mut obus).expect("sized sequence header OBU");
+    assert!(obus[0].has_size_field);
 
-    let seq = parse_sequence_header(&unsized_obu[obus[0].payload_range.clone()])
+    let seq = parse_sequence_header(&sized_obu[obus[0].payload_range.clone()])
         .expect("valid 10-bit seq hdr");
     assert_eq!(seq.max_frame_width, 3840);
     assert_eq!(seq.max_frame_height, 2160);
@@ -238,7 +238,7 @@ fn parses_10bit_timing_multi_op_and_initial_delay_av1c() {
     assert!(seq.initial_presentation_delay_present);
     assert_eq!(seq.initial_presentation_delay_minus_1, 3);
 
-    let av1c = build_av1c(&seq, &unsized_obu, &obus[0]).expect("av1C");
+    let av1c = build_av1c(&seq, &sized_obu, &obus[0]).expect("av1C");
     assert_eq!(av1c[0], 0x81);
     assert_eq!(av1c[1], 13); // profile 0, level 13
                              // tier=0, hbd=1 (0x40), 12b=0, mono=0, sub_x=1 (0x08), sub_y=1 (0x04), csp=1 (0x01) = 0x4d
@@ -353,6 +353,23 @@ fn rejects_corrupted_truncated_and_leb128_overflow_inputs() {
     assert_eq!(
         parse_obus_into(&[0x0e], &mut obus),
         Err(Av1ObuError::TruncatedExtensionHeader { offset: 0 })
+    );
+    // 缺少 obu_has_size_field（单条与多条 OBU 均必须拒绝，绝不吞噬剩余字节）
+    assert_eq!(
+        parse_obus_into(
+            &wrap_obu(OBU_SEQUENCE_HEADER, false, &[0x00, 0x01]),
+            &mut obus
+        ),
+        Err(Av1ObuError::MissingSizeField { offset: 0 })
+    );
+    let mut mixed = wrap_obu(OBU_TEMPORAL_DELIMITER, true, &[]);
+    let second_offset = mixed.len();
+    mixed.extend_from_slice(&wrap_obu(OBU_FRAME, false, &[0x10, 0xaa, 0xbb]));
+    assert_eq!(
+        parse_obus_into(&mixed, &mut obus),
+        Err(Av1ObuError::MissingSizeField {
+            offset: second_offset
+        })
     );
     // LEB128 截断
     assert_eq!(

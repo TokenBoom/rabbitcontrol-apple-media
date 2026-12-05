@@ -109,6 +109,8 @@ pub(crate) enum Av1ObuError {
     ForbiddenBitSet { offset: usize },
     /// 声明了 `obu_extension_flag`，但缺少扩展头字节。
     TruncatedExtensionHeader { offset: usize },
+    /// 缺少 `obu_has_size_field`（Low Overhead Bitstream Format §5.2 要求显式长度字段）。
+    MissingSizeField { offset: usize },
     /// LEB128 长度字段提前截断。
     Leb128Truncated { offset: usize },
     /// LEB128 长度超过 AV1 规范上限（> 8 字节或值超过 `u32::MAX`）。
@@ -138,6 +140,12 @@ impl fmt::Display for Av1ObuError {
             }
             Self::TruncatedExtensionHeader { offset } => {
                 write!(f, "AV1 OBU 偏移 {offset} 处缺少 obu_extension_header 字节")
+            }
+            Self::MissingSizeField { offset } => {
+                write!(
+                    f,
+                    "AV1 OBU 偏移 {offset} 处缺少 obu_has_size_field（Low Overhead 流要求显式长度字段）"
+                )
             }
             Self::Leb128Truncated { offset } => {
                 write!(f, "AV1 OBU 偏移 {offset} 处 LEB128 长度截断")
@@ -234,37 +242,32 @@ pub(crate) fn parse_obus_into(input: &[u8], out: &mut Vec<ObuRange>) -> Result<(
             cursor += 1;
         }
 
-        let (payload_start, payload_end) = if has_size_field {
-            let (size_u32, leb_len) = read_leb128(&input[cursor..]).map_err(|e| match e {
-                Av1ObuError::Leb128Truncated { .. } => {
-                    Av1ObuError::Leb128Truncated { offset: cursor }
-                }
-                Av1ObuError::Leb128Overflow { .. } => {
-                    Av1ObuError::Leb128Overflow { offset: cursor }
-                }
-                other => other,
-            })?;
-            let start = cursor + leb_len;
-            let declared = size_u32 as usize;
-            let available = input.len().saturating_sub(start);
-            let Some(end) = start.checked_add(declared) else {
-                return Err(Av1ObuError::PayloadTruncated {
-                    offset: pos,
-                    declared,
-                    available,
-                });
-            };
-            if end > input.len() {
-                return Err(Av1ObuError::PayloadTruncated {
-                    offset: pos,
-                    declared,
-                    available,
-                });
-            }
-            (start, end)
-        } else {
-            (cursor, input.len())
+        if !has_size_field {
+            return Err(Av1ObuError::MissingSizeField { offset: pos });
+        }
+
+        let (size_u32, leb_len) = read_leb128(&input[cursor..]).map_err(|e| match e {
+            Av1ObuError::Leb128Truncated { .. } => Av1ObuError::Leb128Truncated { offset: cursor },
+            Av1ObuError::Leb128Overflow { .. } => Av1ObuError::Leb128Overflow { offset: cursor },
+            other => other,
+        })?;
+        let payload_start = cursor + leb_len;
+        let declared = size_u32 as usize;
+        let available = input.len().saturating_sub(payload_start);
+        let Some(payload_end) = payload_start.checked_add(declared) else {
+            return Err(Av1ObuError::PayloadTruncated {
+                offset: pos,
+                declared,
+                available,
+            });
         };
+        if payload_end > input.len() {
+            return Err(Av1ObuError::PayloadTruncated {
+                offset: pos,
+                declared,
+                available,
+            });
+        }
 
         out.push(ObuRange {
             obu_type,

@@ -34,6 +34,8 @@
 #![allow(unsafe_code)]
 
 pub(crate) mod block_buf;
+mod raw;
+pub(crate) mod teardown;
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -56,159 +58,15 @@ use objc2_core_video::{CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWi
 
 use crate::mailbox::FrameMailbox;
 
-/// `OSStatus`（CFBase.h：`typedef int32_t OSStatus`）。core-media 绑定把它
-/// 保持为 crate 私有，这里自行定义同名别名（与 rc-encode-vt 的 ffi 一致）。
-pub(crate) type OSStatus = i32;
-
-/// `kCMVideoCodecType_AV1 = 'av01'`（CoreMedia/CMFormatDescription.h）。
-const K_CM_VIDEO_CODEC_TYPE_AV1: u32 = u32::from_be_bytes(*b"av01");
-
-/// `kVTPropertyNotSupportedErr`（VTErrors.h）：属性被当前解码器拒绝。
-const K_VT_PROPERTY_NOT_SUPPORTED_ERR: OSStatus = -12900;
-/// `kVTDecodeFrame_EnableAsynchronousDecompression`（VTErrors.h：`1 << 0`）。
-const K_VT_DECODE_FRAME_ENABLE_ASYNC: u32 = 1 << 0;
-/// `kVTDecodeInfo_Asynchronous`（VTErrors.h：`1 << 0`）。
-const K_VT_DECODE_INFO_ASYNCHRONOUS: u32 = 1 << 0;
-/// `kVTDecodeInfo_FrameDropped`（VTErrors.h：`1 << 1`）：VT 主动丢弃本帧未解码输出。
-pub(crate) const K_VT_DECODE_INFO_FRAME_DROPPED: u32 = 1 << 1;
-/// 异步流水线解码最大在途帧数（严格遵守铁律 1：≤ 2）。
-pub(crate) const MAX_PIPELINED_IN_FLIGHT: usize = 2;
-/// 异步流水线已提交帧防硬件/XPC 挂死的看门狗超时下限（250 ms）。
-/// 常规帧预算（如 6 ms / 10 ms）用于软跳过过期渲染而不破坏 DPB 参考链；
-/// 仅当硬件回调超过看门狗仍未返回时才判定真挂死并断链恢复。
-pub(crate) const PIPELINED_DECODE_WATCHDOG: Duration = Duration::from_millis(250);
-
-/// `kCMTimeInvalid`：flags 为空（不含 Valid）即非数值时间。
-const CMTIME_INVALID: CMTime = CMTime {
-    epoch: 0,
-    value: 0,
-    timescale: 0,
-    flags: CMTimeFlags::empty(),
+use raw::{
+    promote_thread_qos_once, VtDecompressionOutputCallbackRecord, CMTIME_INVALID,
+    K_CM_VIDEO_CODEC_TYPE_AV1, K_VT_COULD_NOT_FIND_VIDEO_DECODER_ERR,
+    K_VT_DECODE_FRAME_ENABLE_ASYNC, K_VT_DECODE_INFO_ASYNCHRONOUS, K_VT_INVALID_SESSION_ERR,
+    K_VT_PROPERTY_NOT_SUPPORTED_ERR, K_VT_VIDEO_DECODER_MALFUNCTION_ERR,
 };
-
-// ─────────────────────────────────────────────────────────────────────────────
-// 提交线程 QoS（pthread/qos.h，macOS 10.10+，libSystem）
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// `QOS_CLASS_USER_INTERACTIVE`（pthread/qos.h：`0x21`）。
-const QOS_CLASS_USER_INTERACTIVE: i32 = 0x21;
-/// `QOS_CLASS_UNSPECIFIED`（pthread/qos.h：`0x00`）——只由 getter 返回。
-const QOS_CLASS_UNSPECIFIED: i32 = 0x00;
-
-/// pthread QoS C API 声明（pthread/qos.h）。
-mod qos_raw {
-    /// `pthread_t`（不透明指针）。
-    type PthreadT = *mut super::c_void;
-    // SAFETY: 声明与 pthread/qos.h 逐字对应；链接 libSystem（C 运行时，
-    // macOS 10.10+ 全系统可用）。
-    extern "C" {
-        pub fn pthread_self() -> PthreadT;
-        pub fn pthread_get_qos_class_np(
-            thread: PthreadT,
-            qos_class: *mut i32,
-            relative_priority: *mut i32,
-        ) -> i32;
-        pub fn pthread_set_qos_class_self_np(qos_class: i32, relative_priority: i32) -> i32;
-    }
-}
-
-/// 每个解码线程仅抬升一次 QoS 到 `USER_INTERACTIVE`（避免每帧重复 3 次 pthread 系统调用）。
-fn promote_thread_qos_once() {
-    use std::cell::Cell;
-    thread_local! {
-        static PROMOTED: Cell<bool> = const { Cell::new(false) };
-    }
-    PROMOTED.with(|flag| {
-        if flag.get() {
-            return;
-        }
-        flag.set(true);
-        let mut class: i32 = QOS_CLASS_UNSPECIFIED;
-        let mut priority: i32 = 0;
-        // SAFETY: 两个出参指向本栈帧合法内存；pthread_self 返回当前线程句柄。
-        let ok = unsafe {
-            qos_raw::pthread_get_qos_class_np(qos_raw::pthread_self(), &mut class, &mut priority)
-        };
-        if ok == 0 && class >= QOS_CLASS_USER_INTERACTIVE {
-            return;
-        }
-        // SAFETY: 只作用于当前线程；USER_INTERACTIVE 与 priority 0 是合法入参。
-        unsafe {
-            qos_raw::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-        }
-    });
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// VideoToolbox C API 声明（VTDecompressionSession.h / VTSession.h）
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// 解码输出回调签名（VTDecompressionSession.h：
-/// `typedef void (*VTDecompressionOutputCallback)`）。按 C 惯例
-/// `CVImageBufferRef` 重解释为 `CVPixelBuffer`（H.264 解码输出的真身）。
-type VtDecodeCallbackFn = unsafe extern "C" fn(
-    decompression_output_refcon: *mut c_void,
-    source_frame_refcon: *mut c_void,
-    status: OSStatus,
-    info_flags: u32,
-    image_buffer: *mut CVPixelBuffer,
-    presentation_time_stamp: CMTime,
-    presentation_duration: CMTime,
-);
-
-/// `VTDecompressionOutputCallbackRecord`（按值传给 `VTDecompressionSessionCreate`）。
-#[repr(C)]
-struct VtDecompressionOutputCallbackRecord {
-    /// 回调函数指针（本实现恒为 `Some`）。
-    callback: VtDecodeCallbackFn,
-    /// 回调 refcon（指向 `Arc<FrameMailbox<CallbackPayload>>` 的堆分配）。
-    refcon: *mut c_void,
-}
-
-/// 属性键与函数的裸声明。会话句柄按 C 惯例用 `*mut c_void`（指向不透明结构）。
-mod raw {
-    use super::{c_void, CFString, OSStatus, VtDecompressionOutputCallbackRecord};
-
-    // SAFETY: 声明与 VideoToolbox 头文件逐字对应；链接 VideoToolbox 框架。
-    #[link(name = "VideoToolbox", kind = "framework")]
-    extern "C" {
-        /// 属性键（CFStringRef 常量，永不指向无效内存但按 C 头文件是可空指针类型）。
-        pub static kVTDecompressionPropertyKey_RealTime: Option<&'static CFString>;
-
-        pub fn VTDecompressionSessionCreate(
-            allocator: *const c_void,
-            video_format_description: *const c_void,
-            decoder_specification: *const c_void,
-            image_buffer_attributes: *const c_void,
-            output_callback: *const VtDecompressionOutputCallbackRecord,
-            session_out: *mut *mut c_void,
-        ) -> OSStatus;
-        /// 在 VTSession.h；`VTDecompressionSessionRef` 可安全重解释为 `VTSessionRef`。
-        pub fn VTSessionSetProperty(
-            session: *mut c_void,
-            property_key: *const CFString,
-            property_value: *const c_void,
-        ) -> OSStatus;
-        pub fn VTDecompressionSessionDecodeFrame(
-            session: *mut c_void,
-            sample_buffer: *mut c_void,
-            decode_flags: u32,
-            source_frame_refcon: *mut c_void,
-            info_flags_out: *mut u32,
-        ) -> OSStatus;
-        pub fn VTDecompressionSessionWaitForAsynchronousFrames(session: *mut c_void) -> OSStatus;
-        pub fn VTDecompressionSessionInvalidate(session: *mut c_void);
-        /// `Boolean VTIsHardwareDecodeSupported(CMVideoCodecType codecType)`
-        /// （VTDecompressionSession.h，API_AVAILABLE(macos(10.13), ios(11.0))）。
-        pub fn VTIsHardwareDecodeSupported(codec_type: u32) -> u8;
-    }
-
-    // SAFETY: CoreFoundation 的 CFRelease，同样按 C 头文件声明（CFBase.h）。
-    #[link(name = "CoreFoundation", kind = "framework")]
-    extern "C" {
-        pub fn CFRelease(cf: *const c_void);
-    }
-}
+pub(crate) use raw::{
+    OSStatus, K_VT_DECODE_INFO_FRAME_DROPPED, MAX_PIPELINED_IN_FLIGHT, PIPELINED_DECODE_WATCHDOG,
+};
 
 /// 动态探测当前 Apple 设备是否支持 AV1 硬件解码（`VTIsHardwareDecodeSupported('av01')`）。
 ///
@@ -241,11 +99,16 @@ struct CallbackPayload {
 // 全局可用），CVPixelBuffer 本身在解出后不做任何并发可变访问。
 unsafe impl Send for CallbackPayload {}
 
+struct SyncSlotState {
+    payload: Option<CallbackPayload>,
+    waiter_waiting: bool,
+    closed: bool,
+}
+
 /// 回调共享上下文：区分同步快路径（`source_frame_refcon == 0`，免 Condvar 唤醒与 VecDeque 扫描）
 /// 与异步流水线路径（`source_frame_refcon != 0`，投递至帧序邮箱）。
-/// `sync_slot.1` 表示主线程是否在异步回退路径上等待，常规同步内联路径下为 `false`，零 `notify_one` 开销。
 struct CallbackContext {
-    sync_slot: Mutex<(Option<CallbackPayload>, bool)>,
+    sync_slot: Mutex<SyncSlotState>,
     sync_cond: Condvar,
     mailbox: FrameMailbox<CallbackPayload>,
 }
@@ -253,10 +116,37 @@ struct CallbackContext {
 impl CallbackContext {
     fn new() -> Self {
         Self {
-            sync_slot: Mutex::new((None, false)),
+            sync_slot: Mutex::new(SyncSlotState {
+                payload: None,
+                waiter_waiting: false,
+                closed: false,
+            }),
             sync_cond: Condvar::new(),
             mailbox: FrameMailbox::new(),
         }
+    }
+
+    fn clear_sync_slot(&self) {
+        let old = {
+            let mut g = self.sync_slot.lock().unwrap_or_else(|e| e.into_inner());
+            g.waiter_waiting = false;
+            g.payload.take()
+        };
+        drop(old);
+    }
+
+    /// Drop 屏障：关闭邮箱与同步槽，在持锁期间唤醒所有等待者，并在锁外释放全部滞留载荷。
+    fn close_and_clear(&self) {
+        self.mailbox.close_and_clear();
+        let old = {
+            let mut g = self.sync_slot.lock().unwrap_or_else(|e| e.into_inner());
+            g.closed = true;
+            g.waiter_waiting = false;
+            let old = g.payload.take();
+            self.sync_cond.notify_all();
+            old
+        };
+        drop(old);
     }
 }
 
@@ -272,10 +162,10 @@ unsafe extern "C" fn vt_decode_callback(
     _presentation_duration: CMTime,
 ) {
     // SAFETY: refcon 是 Create 时传入的 `Arc::as_ptr(&cb_ctx)`，指向
-    // DecompressionSession.cb_ctx 的堆内层分配。存活期由 Drop 顺序保证：
-    // WaitForAsynchronousFrames（等在途回调）+ Invalidate（不再有新回调）
-    // + 锁屏障（等正在执行的回调离开临界区）都先于 Arc 释放，
-    // 因此这里的解引用不可能悬垂。
+    // DecompressionSession.cb_ctx 的堆内层分配。存活期由 Drop 有界异步销毁保证：
+    // `cb_ctx` 的 `Arc` 整体移交销毁线程，直到 `VTDecompressionSessionInvalidate` +
+    // 二次 `close_and_clear` 锁屏障 + `CFRelease(session)` 全部完成后才释放（若达上限/spawn 失败则
+    // `mem::forget` 保活），因此这里的解引用不可能悬垂。
     let ctx = unsafe { &*(decompression_output_refcon as *const CallbackContext) };
     // SAFETY: NonNull::new 只做空指针检查；闭包里的 retain 依据回调契约——
     // image_buffer 在回调期间有效，retain(+1) 升级为自有引用，随状态移动/释放。
@@ -288,12 +178,18 @@ unsafe extern "C" fn vt_decode_callback(
     };
     if source_frame_refcon.is_null() {
         let mut slot = ctx.sync_slot.lock().unwrap_or_else(|e| e.into_inner());
-        let should_notify = slot.1;
-        slot.0 = Some(payload);
-        drop(slot);
-        if should_notify {
+        if slot.closed {
+            drop(slot);
+            drop(payload);
+            return;
+        }
+        let old = slot.payload.replace(payload);
+        if slot.waiter_waiting {
+            // 持锁期间 notify_one，确保释放锁后不再访问 ctx.sync_cond。
             ctx.sync_cond.notify_one();
         }
+        drop(slot);
+        drop(old);
     } else {
         // sourceFrameRefcon 原样带回提交时的非零帧号。
         let frame_id = source_frame_refcon as usize as u64;
@@ -326,6 +222,17 @@ impl OwnedDecodeOutput {
     }
 }
 
+/// 解码会话构建失败分类：明确区分硬件不支持（需立刻上报触发 codec 降级）、
+/// 参数集/尺寸非法（单帧可恢复丢弃，不杀已有会话）与瞬态会话创建错误。
+pub(crate) enum SessionCreateError {
+    /// 硬件/系统明确不支持该编解码器（如 M1/M2 无 AV1 硬解或 `kVTCouldNotFindVideoDecoderErr`）。
+    UnsupportedHardware(String),
+    /// 参数集语法损坏、`av1C` 非法或分辨率超限（属于单帧内容异常，不应终止整条会话）。
+    InvalidParameters(String),
+    /// 会话创建/属性设置瞬态失败。
+    SessionFailed(String),
+}
+
 /// 解码失败原因（lib.rs 映射到 rc_types::Error / DecodeOutput）。
 pub(crate) enum DecodeFailure {
     /// 提交后等到预算/看门狗尽头回调仍未到达（E 系超时语义的解码侧对应）。
@@ -335,8 +242,8 @@ pub(crate) enum DecodeFailure {
     FrameDropped(String),
     /// 回调携带非零 OSStatus 错误（参考链/码流/瞬态会话异常）。
     Callback(String),
-    /// 提交或装帧失败（会话/样本层面）。
-    Failed(String),
+    /// 提交或装帧失败（样本层面或会话失效）。
+    Failed { msg: String, session_invalid: bool },
 }
 
 impl fmt::Display for DecodeFailure {
@@ -345,7 +252,7 @@ impl fmt::Display for DecodeFailure {
             DecodeFailure::Timeout => write!(f, "等待解码输出超时（回调未到达）"),
             DecodeFailure::FrameDropped(msg) => write!(f, "{msg}"),
             DecodeFailure::Callback(msg) => write!(f, "{msg}"),
-            DecodeFailure::Failed(msg) => write!(f, "{msg}"),
+            DecodeFailure::Failed { msg, .. } => write!(f, "{msg}"),
         }
     }
 }
@@ -392,6 +299,7 @@ pub(crate) struct InFlightDecode {
 
 /// 异步流水线单帧回收结果。
 pub(crate) struct PipelinedDecodeOutput {
+    pub submit_id: u64,
     pub token: u64,
     pub content_is_idr: bool,
     pub started: Instant,
@@ -400,26 +308,39 @@ pub(crate) struct PipelinedDecodeOutput {
     pub result: Result<OwnedDecodeOutput, DecodeFailure>,
 }
 
+/// 跨线程移交 `VTDecompressionSessionRef` 句柄的轻量封装（仅在 `Drop` 移交销毁线程使用）。
+struct SendSessionPtr(NonNull<c_void>);
+
+// SAFETY: `VTDecompressionSessionRef` 仅在唯一持有者移交到 `"rc-vt-dec-teardown"` 线程执行
+// `Invalidate` + `CFRelease` 时跨线程传递，不存在并发读写。
+unsafe impl Send for SendSessionPtr {}
+
+struct VtDecodeTeardownPayload {
+    session: SendSessionPtr,
+    _format_description: Option<CFRetained<CMFormatDescription>>,
+    cb_ctx: Arc<CallbackContext>,
+}
+
+// SAFETY: `CFRetained<CMFormatDescription>` 仅随所有权移交并在销毁线程释放（CoreFoundation
+// 引用计数线程安全，不可变只读对象）；`SendSessionPtr` 与 `Arc<CallbackContext>` 均满足 `Send`。
+unsafe impl Send for VtDecodeTeardownPayload {}
+
 /// 一个配置好的 `VTDecompressionSession`。
 ///
 /// `Send`：随 `VtDecoder`（`Decoder: Send`）跨线程**移交所有权**；所有
 /// 访问都发生在持有 `&mut self` 的单一线程上，回调线程只经 `cb_ctx`
 /// 触碰数据。
 pub(crate) struct DecompressionSession {
-    /// +1 的会话引用（VTDecompressionSessionCreate 返回）。Drop 前必须先
-    /// Invalidate（Apple 文档要求），见 [`DecompressionSession::drop`]。
+    /// +1 的会话引用（VTDecompressionSessionCreate 返回）。Drop 通过有界销毁线程执行
+    /// Invalidate + CFRelease，见 [`DecompressionSession::drop`]。
     session: NonNull<c_void>,
-    /// 会话的格式描述（SPS/PPS 构建时的 +1 引用）。每个样本都引用它；
-    /// CMSampleBuffer 会自行 retain，这里是会话级的兜底所有权。
-    _format_description: CFRetained<CMFormatDescription>,
-    /// 回调共享上下文（refcon 指向其堆内层分配）。必须排在 session 之后：
-    /// 字段按声明顺序释放，Arc 在 Drop 手动 CFRelease(session) 与锁屏障
-    /// 之后才 drop。
+    /// 会话的格式描述（参数集构建时的 +1 引用）；Drop 时 `.take()` 一并移交销毁线程。
+    _format_description: Option<CFRetained<CMFormatDescription>>,
+    /// 回调共享上下文（refcon 指向其堆内层分配）；Drop 时克隆移交销毁线程保活至 Invalidate 之后。
     cb_ctx: Arc<CallbackContext>,
     /// 异步流水线在途元数据队列（容量 ≤ `MAX_PIPELINED_IN_FLIGHT = 2`）。
     in_flight: VecDeque<InFlightDecode>,
-    /// 上一帧是否可能残留迟到/未消费邮箱条目（仅在超时或提交后异常退出时置位，
-    /// 常规单帧同步路径跳过无谓的 `mailbox.clear()` 锁获取）。
+    /// 上一帧是否可能残留迟到/未消费邮箱条目（仅在超时或提交后异常退出时置位）。
     mailbox_dirty: bool,
 }
 
@@ -429,11 +350,14 @@ pub(crate) struct DecompressionSession {
 unsafe impl Send for DecompressionSession {}
 
 impl DecompressionSession {
-    /// 从参数集（SPS/PPS 的 NAL 载荷，含 NAL 头字节）建格式描述并创建
-    /// 解码会话，设置 RealTime（D3）。
-    ///
-    /// 任何一步失败都返回 `Err`（错误经构造路径上报为 `Error::Decoder`）。
-    pub(crate) fn new(sps: &[u8], pps: &[u8]) -> Result<Self, String> {
+    /// 从参数集（SPS/PPS 的 NAL 载荷，含 NAL 头字节）建格式描述，先经 CoreMedia
+    /// `CMVideoFormatDescriptionGetDimensions` 权威校验分辨率上限，再创建解码会话并设置 RealTime（D3）。
+    pub(crate) fn new(
+        sps: &[u8],
+        pps: &[u8],
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<Self, SessionCreateError> {
         // 1. SPS/PPS → CMVideoFormatDescription（AVCC 长度前缀宽度 = 4，
         //    与装帧侧 to_avcc_without_parameter_sets 的 4 字节前缀一致）。
         let pointers = [
@@ -456,17 +380,33 @@ impl DecompressionSession {
             )
         };
         if status != 0 {
-            return Err(format!(
+            return Err(SessionCreateError::InvalidParameters(format!(
                 "CMVideoFormatDescriptionCreateFromH264ParameterSets 失败: OSStatus {status}"
-            ));
+            )));
         }
         // SAFETY: Create 成功（status==0）时 desc_out 是 +1 所有权引用
         //（CM_RETURNS_RETAINED_PARAMETER）。
         let desc = NonNull::new(desc_out as *mut CMFormatDescription)
             .map(|ptr| unsafe { CFRetained::from_raw(ptr) })
             .ok_or_else(|| {
-                "CMVideoFormatDescriptionCreateFromH264ParameterSets 返回 0 但描述为空".to_string()
+                SessionCreateError::InvalidParameters(
+                    "CMVideoFormatDescriptionCreateFromH264ParameterSets 返回 0 但描述为空"
+                        .to_string(),
+                )
             })?;
+        // 第二道权威尺寸上限终检：即使纯 Rust SPS 解析遇到未知高档扩展，此处绝不跳过尺寸校验。
+        // SAFETY: desc 为合法视频格式描述，CMVideoFormatDescriptionGetDimensions 同步只读解析其尺寸。
+        let dims = unsafe { CMVideoFormatDescriptionGetDimensions(&desc) };
+        if dims.width <= 0
+            || dims.height <= 0
+            || dims.width as u32 > max_width
+            || dims.height as u32 > max_height
+        {
+            return Err(SessionCreateError::InvalidParameters(format!(
+                "H.264 SPS 声明 {}x{} 超过解码上限 {}x{}",
+                dims.width, dims.height, max_width, max_height
+            )));
+        }
         Self::from_format_description(desc)
     }
 
@@ -477,7 +417,7 @@ impl DecompressionSession {
         pps: &[u8],
         max_width: u32,
         max_height: u32,
-    ) -> Result<Self, Result<String, String>> {
+    ) -> Result<Self, SessionCreateError> {
         let pointers = [
             NonNull::from(vps).cast::<u8>(),
             NonNull::from(sps).cast::<u8>(),
@@ -499,7 +439,7 @@ impl DecompressionSession {
             )
         };
         if status != 0 {
-            return Err(Ok(format!(
+            return Err(SessionCreateError::InvalidParameters(format!(
                 "CMVideoFormatDescriptionCreateFromHEVCParameterSets 失败: OSStatus {status}"
             )));
         }
@@ -507,7 +447,7 @@ impl DecompressionSession {
         let desc = NonNull::new(desc_out as *mut CMFormatDescription)
             .map(|ptr| unsafe { CFRetained::from_raw(ptr) })
             .ok_or_else(|| {
-                Ok(
+                SessionCreateError::InvalidParameters(
                     "CMVideoFormatDescriptionCreateFromHEVCParameterSets 返回 0 但描述为空"
                         .to_string(),
                 )
@@ -519,18 +459,16 @@ impl DecompressionSession {
             || dims.width as u32 > max_width
             || dims.height as u32 > max_height
         {
-            return Err(Err(format!(
+            return Err(SessionCreateError::InvalidParameters(format!(
                 "HEVC SPS 声明 {}x{} 超过解码上限 {}x{}",
                 dims.width, dims.height, max_width, max_height
             )));
         }
-        Self::from_format_description(desc).map_err(Ok)
+        Self::from_format_description(desc)
     }
 
     /// 从 ISO BMFF `av1C` 配置记录与帧尺寸构建 AV1 `CMVideoFormatDescription` 并创建硬件解码会话。
     ///
-    /// 返回 `Err(Ok(msg))` 表示硬件/会话级不支持或失败（映射为 `Error::Decoder`），
-    /// 返回 `Err(Err(msg))` 表示 `av1C` 或尺寸非法（映射为 `Error::InvalidFrame`）。
     /// 全程通过 `CFRetained` 管理 `CFData` / `CFDictionary` / `CMFormatDescription`，
     /// 任何错误路径均零 `CFTypeRef` 泄漏。
     pub(crate) fn new_av1(
@@ -539,24 +477,26 @@ impl DecompressionSession {
         height: u32,
         max_width: u32,
         max_height: u32,
-    ) -> Result<Self, Result<String, String>> {
+    ) -> Result<Self, SessionCreateError> {
         if av1c.len() < 4 || av1c[0] != crate::av1_obu::AV1C_MARKER_VERSION {
-            return Err(Err(
+            return Err(SessionCreateError::InvalidParameters(
                 "AV1 av1C 配置非法（长度不足 4 字节或 marker/version 不等于 0x81）".to_string(),
             ));
         }
         if width == 0 || height == 0 || width > max_width || height > max_height {
-            return Err(Err(format!(
+            return Err(SessionCreateError::InvalidParameters(format!(
                 "AV1 Sequence Header 声明 {width}x{height} 超过解码上限 {max_width}x{max_height}"
             )));
         }
-        let width_i32 =
-            i32::try_from(width).map_err(|_| Err(format!("AV1 帧宽 {width} 超出 i32::MAX")))?;
-        let height_i32 =
-            i32::try_from(height).map_err(|_| Err(format!("AV1 帧高 {height} 超出 i32::MAX")))?;
+        let width_i32 = i32::try_from(width).map_err(|_| {
+            SessionCreateError::InvalidParameters(format!("AV1 帧宽 {width} 超出 i32::MAX"))
+        })?;
+        let height_i32 = i32::try_from(height).map_err(|_| {
+            SessionCreateError::InvalidParameters(format!("AV1 帧高 {height} 超出 i32::MAX"))
+        })?;
 
         if !is_hardware_av1_decode_supported() {
-            return Err(Ok(
+            return Err(SessionCreateError::UnsupportedHardware(
                 "Apple VideoToolbox 不支持本机 AV1 硬件解码 (VTIsHardwareDecodeSupported('av01') == false)"
                     .to_string(),
             ));
@@ -585,7 +525,11 @@ impl DecompressionSession {
                 &kCFTypeDictionaryValueCallBacks,
             )
         }
-        .ok_or_else(|| Ok("创建 AV1 SampleDescriptionExtensionAtoms 字典失败".to_string()))?;
+        .ok_or_else(|| {
+            SessionCreateError::SessionFailed(
+                "创建 AV1 SampleDescriptionExtensionAtoms 字典失败".to_string(),
+            )
+        })?;
 
         // SAFETY: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms 为 CoreMedia
         // 框架静态只读 CFString 常量（API_AVAILABLE(macos(10.7), ios(4.0))），只读无竞争。
@@ -607,7 +551,11 @@ impl DecompressionSession {
                 &kCFTypeDictionaryValueCallBacks,
             )
         }
-        .ok_or_else(|| Ok("创建 AV1 FormatDescription extensions 字典失败".to_string()))?;
+        .ok_or_else(|| {
+            SessionCreateError::SessionFailed(
+                "创建 AV1 FormatDescription extensions 字典失败".to_string(),
+            )
+        })?;
 
         // 2. CMVideoFormatDescriptionCreate('av01', width, height, extensions)
         let mut desc_out: *const CMFormatDescription = std::ptr::null();
@@ -624,7 +572,7 @@ impl DecompressionSession {
             )
         };
         if status != 0 {
-            return Err(Ok(format!(
+            return Err(SessionCreateError::InvalidParameters(format!(
                 "CMVideoFormatDescriptionCreate(av01) 失败: OSStatus {status}"
             )));
         }
@@ -632,7 +580,9 @@ impl DecompressionSession {
         let desc = NonNull::new(desc_out as *mut CMFormatDescription)
             .map(|ptr| unsafe { CFRetained::from_raw(ptr) })
             .ok_or_else(|| {
-                Ok("CMVideoFormatDescriptionCreate(av01) 返回 0 但描述为空".to_string())
+                SessionCreateError::InvalidParameters(
+                    "CMVideoFormatDescriptionCreate(av01) 返回 0 但描述为空".to_string(),
+                )
             })?;
 
         // 3. 显式要求硬件 AV1 解码（通过静态 CFString 键构造，兼容 IPHONEOS_DEPLOYMENT_TARGET=13.0，
@@ -655,19 +605,23 @@ impl DecompressionSession {
                 &kCFTypeDictionaryValueCallBacks,
             )
         }
-        .ok_or_else(|| Ok("创建 AV1 decoder_specification 字典失败".to_string()))?;
+        .ok_or_else(|| {
+            SessionCreateError::SessionFailed("创建 AV1 decoder_specification 字典失败".to_string())
+        })?;
 
-        Self::from_format_description_with_spec(desc, Some(&decoder_spec)).map_err(Ok)
+        Self::from_format_description_with_spec(desc, Some(&decoder_spec))
     }
 
-    fn from_format_description(desc: CFRetained<CMFormatDescription>) -> Result<Self, String> {
+    fn from_format_description(
+        desc: CFRetained<CMFormatDescription>,
+    ) -> Result<Self, SessionCreateError> {
         Self::from_format_description_with_spec(desc, None)
     }
 
     fn from_format_description_with_spec(
         desc: CFRetained<CMFormatDescription>,
         decoder_spec: Option<&CFDictionary>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, SessionCreateError> {
         // 2. 建解码会话。H.264/HEVC 的 decoder_specification 为 null（系统默认优先硬件、
         //    软件兜底，保持既有热路径完全不变）；AV1 传入显式硬件要求字典；
         //    image_buffer_attributes 传 null，输出原生 NV12 IOSurface，对零拷贝渲染最友好。
@@ -698,16 +652,19 @@ impl DecompressionSession {
             )
         };
         if status != 0 || session_out.is_null() {
-            return Err(format!(
-                "VTDecompressionSessionCreate 失败: OSStatus {status}"
-            ));
+            let msg = format!("VTDecompressionSessionCreate 失败: OSStatus {status}");
+            return Err(if status == K_VT_COULD_NOT_FIND_VIDEO_DECODER_ERR {
+                SessionCreateError::UnsupportedHardware(msg)
+            } else {
+                SessionCreateError::SessionFailed(msg)
+            });
         }
         // SAFETY: 上面已判空；Create 成功时 session_out 是 +1 所有权引用。
         let session = unsafe { NonNull::new_unchecked(session_out) };
 
         let created = Self {
             session,
-            _format_description: desc,
+            _format_description: Some(desc),
             cb_ctx,
             in_flight: VecDeque::with_capacity(MAX_PIPELINED_IN_FLIGHT),
             mailbox_dirty: false,
@@ -720,7 +677,9 @@ impl DecompressionSession {
         // SDK 常量在框架加载时初始化、永不释放，读取无数据竞争。
         let realtime_key =
             unsafe { raw::kVTDecompressionPropertyKey_RealTime }.ok_or_else(|| {
-                "VideoToolbox SDK 常量缺失: kVTDecompressionPropertyKey_RealTime".to_string()
+                SessionCreateError::SessionFailed(
+                    "VideoToolbox SDK 常量缺失: kVTDecompressionPropertyKey_RealTime".to_string(),
+                )
             })?;
         // CFBoolean::new 返回的是不可变单例（kCFBooleanTrue）的静态引用。
         let value = CFBoolean::new(true);
@@ -735,9 +694,9 @@ impl DecompressionSession {
             )
         };
         if status != 0 && status != K_VT_PROPERTY_NOT_SUPPORTED_ERR {
-            return Err(format!(
+            return Err(SessionCreateError::SessionFailed(format!(
                 "设置 kVTDecompressionPropertyKey_RealTime (D3) 失败: OSStatus {status}"
-            ));
+            )));
         }
         block_buf::apply_best_effort_decoder_properties(created.session.as_ptr());
         Ok(created)
@@ -745,16 +704,25 @@ impl DecompressionSession {
 
     fn build_sample_buffer(
         &self,
-        avcc: Vec<u8>,
+        avcc: Box<block_buf::OwnedBlock>,
         pool: &block_buf::AvccBufferPool,
         pts_frame_id: u64,
     ) -> Result<CFRetained<CMSampleBuffer>, DecodeFailure> {
         // 1. AVCC → CMBlockBuffer（CustomBlockSource 零拷贝移交 + FreeBlock 自动归还回收池）。
         let block = block_buf::create_block_buffer_owned(avcc, pool).map_err(|status| {
-            DecodeFailure::Failed(format!(
-                "CMBlockBufferCreateWithMemoryBlock 失败: OSStatus {status}"
-            ))
+            DecodeFailure::Failed {
+                msg: format!("CMBlockBufferCreateWithMemoryBlock 失败: OSStatus {status}"),
+                session_invalid: false,
+            }
         })?;
+
+        let desc = self
+            ._format_description
+            .as_deref()
+            .ok_or_else(|| DecodeFailure::Failed {
+                msg: "解码会话格式描述已释放".to_string(),
+                session_invalid: true,
+            })?;
 
         // 2. CMSampleBuffer（1 个样本 + 1 条单调 PTS timing；无 B 帧不设 DTS）。
         let timing = [CMSampleTimingInfo {
@@ -773,7 +741,7 @@ impl DecompressionSession {
             CMSampleBuffer::create_ready(
                 None,
                 Some(&block),
-                Some(&self._format_description),
+                Some(desc),
                 1,
                 1,
                 timing.as_ptr(),
@@ -783,9 +751,10 @@ impl DecompressionSession {
             )
         };
         if status != 0 || sample_out.is_null() {
-            return Err(DecodeFailure::Failed(format!(
-                "CMSampleBufferCreateReady 失败: OSStatus {status}"
-            )));
+            return Err(DecodeFailure::Failed {
+                msg: format!("CMSampleBufferCreateReady 失败: OSStatus {status}"),
+                session_invalid: false,
+            });
         }
         // SAFETY: 上面已判空；Create 成功时 sample_out 是 +1 所有权引用。
         Ok(unsafe { CFRetained::from_raw(NonNull::new_unchecked(sample_out)) })
@@ -819,51 +788,55 @@ impl DecompressionSession {
         )
     }
 
-    /// 等待所有在途异步帧结束并清空邮箱残留（flush / 切回同步 / 异常清理前调用）。
-    pub(crate) fn wait_and_clear(&mut self) {
-        if !self.in_flight.is_empty() || self.mailbox_dirty {
-            // SAFETY: session 有效，等待全部在途异步回调完成。
-            unsafe {
-                raw::VTDecompressionSessionWaitForAsynchronousFrames(self.session.as_ptr());
+    /// 有界等待全部在途异步帧结束并清空邮箱残留（绝不调用无超时 `VTDecompressionSessionWaitForAsynchronousFrames`）。
+    ///
+    /// 返回 `true` 表示全部在途帧在看门狗上限内干净排空；返回 `false` 表示发生超时，调用方可据此重置疑似卡死的会话。
+    pub(crate) fn wait_and_clear(&mut self) -> bool {
+        let mut all_drained = true;
+        if !self.in_flight.is_empty() {
+            let cap_deadline = Instant::now()
+                .checked_add(PIPELINED_DECODE_WATCHDOG)
+                .unwrap_or_else(|| Instant::now() + Duration::from_secs(1));
+            while let Some(meta) = self.in_flight.pop_front() {
+                let dl = meta.watchdog_deadline.min(cap_deadline);
+                if self.cb_ctx.mailbox.take(meta.submit_id, dl).is_none() {
+                    all_drained = false;
+                }
             }
-            self.in_flight.clear();
+        }
+        if !all_drained || self.mailbox_dirty {
             self.cb_ctx.mailbox.clear();
-            {
-                let mut g = self
-                    .cb_ctx
-                    .sync_slot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                g.0.take();
-                g.1 = false;
-            }
+            self.cb_ctx.clear_sync_slot();
             self.mailbox_dirty = false;
         }
+        all_drained
     }
 
-    /// 异步流水线重建会话前排空旧会话全部在途帧，保留其 FIFO 输出供 `recv_decoded` 顺序交付，
-    /// 避免上层 `ControllerPipeline` 与底层在途计数失步。
+    /// 异步流水线重建会话前**有界**排空旧会话全部在途帧（上限 `PIPELINED_DECODE_WATCHDOG`），
+    /// 保留 FIFO 输出供 `recv_decoded` 顺序交付，既防与上层失步，又绝不因旧会话卡死而永久阻塞。
     pub(crate) fn drain_all_in_flight(&mut self) -> Vec<PipelinedDecodeOutput> {
         let mut drained = Vec::with_capacity(self.in_flight.len());
         if self.in_flight.is_empty() {
             if self.mailbox_dirty {
-                self.wait_and_clear();
+                self.cb_ctx.mailbox.clear();
+                self.cb_ctx.clear_sync_slot();
+                self.mailbox_dirty = false;
             }
             return drained;
         }
-        // SAFETY: session 有效，等待旧会话全部在途异步回调完成。
-        unsafe {
-            raw::VTDecompressionSessionWaitForAsynchronousFrames(self.session.as_ptr());
-        }
-        let now = Instant::now();
+        let cap_deadline = Instant::now()
+            .checked_add(PIPELINED_DECODE_WATCHDOG)
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(1));
         while let Some(meta) = self.in_flight.pop_front() {
+            let dl = meta.watchdog_deadline.min(cap_deadline);
             let (result, completed_at) =
-                if let Some(payload) = self.cb_ctx.mailbox.take(meta.submit_id, now) {
+                if let Some(payload) = self.cb_ctx.mailbox.take(meta.submit_id, dl) {
                     Self::finish_payload(meta.submit_id, payload)
                 } else {
                     (Err(DecodeFailure::Timeout), Instant::now())
                 };
             drained.push(PipelinedDecodeOutput {
+                submit_id: meta.submit_id,
                 token: meta.token,
                 content_is_idr: meta.content_is_idr,
                 started: meta.started,
@@ -873,15 +846,7 @@ impl DecompressionSession {
             });
         }
         self.cb_ctx.mailbox.clear();
-        {
-            let mut g = self
-                .cb_ctx
-                .sync_slot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            g.0.take();
-            g.1 = false;
-        }
+        self.cb_ctx.clear_sync_slot();
         self.mailbox_dirty = false;
         drained
     }
@@ -891,23 +856,29 @@ impl DecompressionSession {
         self.in_flight.len()
     }
 
-    /// 当前异步流水线中是否存在尚未回调的 IDR。
-    pub(crate) fn has_idr_in_flight(&self) -> bool {
-        self.in_flight.iter().any(|f| f.content_is_idr)
+    /// 当前异步流水线中是否存在 `submit_id > min_submit_id` 且尚未回调的 IDR。
+    pub(crate) fn has_idr_in_flight_after(&self, min_submit_id: u64) -> bool {
+        self.in_flight
+            .iter()
+            .any(|f| f.content_is_idr && f.submit_id > min_submit_id)
     }
 
     /// 同步解码一帧：优先走 `decodeFlags = 0` 同步内联快路径（免 Condvar 唤醒与 VecDeque 扫描）；
     /// 仅当 VT 意外走异步分支时以 `sync_cond.wait_timeout` 有界等待。
     pub(crate) fn decode_frame(
         &mut self,
-        avcc: Vec<u8>,
+        avcc: Box<block_buf::OwnedBlock>,
         pool: &block_buf::AvccBufferPool,
         frame_id: u64,
         wait: Duration,
     ) -> Result<OwnedDecodeOutput, DecodeFailure> {
         promote_thread_qos_once();
-        if !self.in_flight.is_empty() || self.mailbox_dirty {
-            self.wait_and_clear();
+        if !self.in_flight.is_empty() {
+            let _ = self.wait_and_clear();
+        } else if self.mailbox_dirty {
+            self.cb_ctx.mailbox.clear();
+            self.cb_ctx.clear_sync_slot();
+            self.mailbox_dirty = false;
         }
         let sample = self.build_sample_buffer(avcc, pool, frame_id)?;
 
@@ -924,19 +895,15 @@ impl DecompressionSession {
             )
         };
         if status != 0 {
-            {
-                let mut g = self
-                    .cb_ctx
-                    .sync_slot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                g.0.take();
-                g.1 = false;
-            }
+            self.cb_ctx.clear_sync_slot();
             self.mailbox_dirty = true;
-            return Err(DecodeFailure::Failed(format!(
-                "VTDecompressionSessionDecodeFrame 失败: OSStatus {status}"
-            )));
+            return Err(DecodeFailure::Failed {
+                msg: format!("VTDecompressionSessionDecodeFrame 失败: OSStatus {status}"),
+                session_invalid: matches!(
+                    status,
+                    K_VT_INVALID_SESSION_ERR | K_VT_VIDEO_DECODER_MALFUNCTION_ERR
+                ),
+            });
         }
 
         // Apple Silicon 真机实证 decodeFlags = 0 时回调 100% 同步内联完成。
@@ -946,7 +913,7 @@ impl DecompressionSession {
                 .sync_slot
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            g.0.take()
+            g.payload.take()
         };
         if let Some(payload) = inline_payload {
             return Self::finish_payload(frame_id, payload).0;
@@ -963,8 +930,8 @@ impl DecompressionSession {
                     .sync_slot
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                g.1 = true;
-                while g.0.is_none() {
+                g.waiter_waiting = true;
+                while g.payload.is_none() && !g.closed {
                     let remain = deadline.saturating_duration_since(Instant::now());
                     if remain.is_zero() {
                         break;
@@ -976,8 +943,8 @@ impl DecompressionSession {
                         .unwrap_or_else(|e| e.into_inner());
                     g = next_g;
                 }
-                g.1 = false;
-                g.0.take()
+                g.waiter_waiting = false;
+                g.payload.take()
             };
             if let Some(payload) = fallback_payload {
                 return Self::finish_payload(frame_id, payload).0;
@@ -990,7 +957,7 @@ impl DecompressionSession {
     /// 2-deep 异步提交一帧（`kVTDecodeFrame_EnableAsynchronousDecompression`，非阻塞）。
     pub(crate) fn submit_decode_frame(
         &mut self,
-        avcc: Vec<u8>,
+        avcc: Box<block_buf::OwnedBlock>,
         pool: &block_buf::AvccBufferPool,
         submit_id: u64,
         token: u64,
@@ -998,13 +965,18 @@ impl DecompressionSession {
         budget: Duration,
     ) -> Result<(), DecodeFailure> {
         if self.in_flight.len() >= MAX_PIPELINED_IN_FLIGHT {
-            return Err(DecodeFailure::Failed(format!(
-                "pipelined decode in_flight limit ({MAX_PIPELINED_IN_FLIGHT}) reached"
-            )));
+            return Err(DecodeFailure::Failed {
+                msg: format!(
+                    "pipelined decode in_flight limit ({MAX_PIPELINED_IN_FLIGHT}) reached"
+                ),
+                session_invalid: false,
+            });
         }
         promote_thread_qos_once();
         if self.mailbox_dirty && self.in_flight.is_empty() {
-            self.wait_and_clear();
+            self.cb_ctx.mailbox.clear();
+            self.cb_ctx.clear_sync_slot();
+            self.mailbox_dirty = false;
         }
         // 非零 refcon 确保回调路由到异步 mailbox（0 保留给同步快路径）。
         let refcon_id = submit_id.max(1);
@@ -1015,7 +987,7 @@ impl DecompressionSession {
             .checked_add(watchdog_wait)
             .unwrap_or_else(|| started + Duration::from_secs(1));
         let mut info_flags: u32 = 0;
-        // SAFETY: 会话与 sample 有效；CMBlockBuffer 通过 CustomBlockSource 拥有该帧独立 Vec 缓冲
+        // SAFETY: 会话与 sample 有效；CMBlockBuffer 通过 CustomBlockSource 拥有该帧独立 OwnedBlock 缓冲
         //（释放时自动归还回收池）；refcon_id 为非零帧号（回调只按整数读取，不解引用）。
         let status = unsafe {
             raw::VTDecompressionSessionDecodeFrame(
@@ -1028,9 +1000,13 @@ impl DecompressionSession {
         };
         if status != 0 {
             self.mailbox_dirty = true;
-            return Err(DecodeFailure::Failed(format!(
-                "VTDecompressionSessionDecodeFrame(async) 失败: OSStatus {status}"
-            )));
+            return Err(DecodeFailure::Failed {
+                msg: format!("VTDecompressionSessionDecodeFrame(async) 失败: OSStatus {status}"),
+                session_invalid: matches!(
+                    status,
+                    K_VT_INVALID_SESSION_ERR | K_VT_VIDEO_DECODER_MALFUNCTION_ERR
+                ),
+            });
         }
         self.in_flight.push_back(InFlightDecode {
             submit_id: refcon_id,
@@ -1065,6 +1041,7 @@ impl DecompressionSession {
             let meta = self.in_flight.pop_front()?;
             let (result, completed_at) = Self::finish_payload(meta.submit_id, payload);
             return Some(PipelinedDecodeOutput {
+                submit_id: meta.submit_id,
                 token: meta.token,
                 content_is_idr: meta.content_is_idr,
                 started: meta.started,
@@ -1078,6 +1055,7 @@ impl DecompressionSession {
             let meta = self.in_flight.pop_front()?;
             self.mailbox_dirty = true;
             return Some(PipelinedDecodeOutput {
+                submit_id: meta.submit_id,
                 token: meta.token,
                 content_is_idr: meta.content_is_idr,
                 started: meta.started,
@@ -1092,26 +1070,59 @@ impl DecompressionSession {
 
 impl Drop for DecompressionSession {
     fn drop(&mut self) {
-        // SAFETY: session 是 Create 返回的 +1 引用。顺序：
-        // 1. WaitForAsynchronousFrames：等在途回调执行完；
-        // 2. Invalidate：返回后不再有新回调；
-        // 3. 锁屏障：等正在执行的回调离开临界区，之后不会再有代码触碰 refcon；
-        // 4. CFRelease 会话；随后字段按声明顺序释放（cb_ctx 的 Arc 最后）。
-        unsafe {
-            raw::VTDecompressionSessionWaitForAsynchronousFrames(self.session.as_ptr());
-            raw::VTDecompressionSessionInvalidate(self.session.as_ptr());
-            self.cb_ctx.mailbox.clear();
-            {
-                let mut g = self
-                    .cb_ctx
-                    .sync_slot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                g.0.take();
-                g.1 = false;
-            }
-            raw::CFRelease(self.session.as_ptr().cast_const());
-        }
+        // 1. 入口先置关闭门控并锁外清空邮箱/同步槽，立即拦截后续迟到回调。
+        self.cb_ctx.close_and_clear();
         self.in_flight.clear();
+
+        // 2. 将会话句柄、格式描述与回调上下文整体移交独立有界销毁线程，彻底消除
+        //    看门狗超时恢复/会话释放时 `VTDecompressionSessionInvalidate` 卡死调用线程的风险。
+        let payload = VtDecodeTeardownPayload {
+            session: SendSessionPtr(self.session),
+            _format_description: self._format_description.take(),
+            cb_ctx: Arc::clone(&self.cb_ctx),
+        };
+        let gate = teardown::global_vt_teardown_gate();
+        let outcome = teardown::run_bounded_teardown(
+            gate,
+            teardown::VT_DECODE_TEARDOWN_SYNC_WAIT,
+            payload,
+            |payload| {
+                // SAFETY: `payload.session` 是 Create 返回的 +1 拥有权句柄，此时已唯一移交本线程。
+                // 刻意不调用无超时的 `VTDecompressionSessionWaitForAsynchronousFrames`：
+                // Apple 文档保证 `VTDecompressionSessionInvalidate` 取消挂起帧并在返回后不再触发回调。
+                // 顺序：Invalidate → 二次锁屏障（close_and_clear）→ CFRelease → drop 格式描述与 cb_ctx。
+                unsafe {
+                    raw::VTDecompressionSessionInvalidate(payload.session.0.as_ptr());
+                }
+                payload.cb_ctx.close_and_clear();
+                // SAFETY: Invalidate 已返回且锁屏障已完成，释放 +1 会话引用。
+                unsafe {
+                    raw::CFRelease(payload.session.0.as_ptr().cast_const());
+                }
+                drop(payload._format_description);
+                drop(payload.cb_ctx);
+            },
+        );
+
+        match outcome {
+            teardown::TeardownOutcome::Completed | teardown::TeardownOutcome::SpawnFailed => {}
+            teardown::TeardownOutcome::DetachedTimeout => {
+                eprintln!(
+                    "[rc-decode-vt] VTDecompressionSession teardown timed out after {}ms; \
+                     detached rc-vt-dec-teardown (in_flight={}/{})",
+                    teardown::VT_DECODE_TEARDOWN_SYNC_WAIT.as_millis(),
+                    gate.in_flight(),
+                    teardown::MAX_IN_FLIGHT_VT_TEARDOWNS,
+                );
+            }
+            teardown::TeardownOutcome::SkippedAtCap => {
+                eprintln!(
+                    "[rc-decode-vt] VTDecompressionSession teardown skipped at concurrency cap \
+                     ({}/{}); leaking stuck session payload to prevent UAF",
+                    gate.in_flight(),
+                    teardown::MAX_IN_FLIGHT_VT_TEARDOWNS,
+                );
+            }
+        }
     }
 }

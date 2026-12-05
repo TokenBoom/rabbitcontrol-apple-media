@@ -76,26 +76,34 @@ mod gates_no_gpu {
         }
         assert!(dec.needs_keyframe());
 
-        // 畸形输入（非起始码开头 / 空输入）：InvalidFrame，绝不进 FFI。
+        // 畸形输入（非起始码开头 / 空输入）：丢帧断链、记录日志并返回可恢复 NeedKeyframe，绝不升级为 fatal！
         for garbage in [vec![0x00, 0x65, 1, 2], Vec::new()] {
-            let err = dec
+            let before_drops = dec.invalid_frame_drops();
+            let out = dec
                 .decode(&garbage, FrameKind::P, Timestamp(10_000_000))
-                .expect_err("畸形输入必须报错");
-            assert!(
-                matches!(err, Error::InvalidFrame(ref msg) if msg.contains("Annex-B")),
-                "应报 InvalidFrame 并点出 Annex-B，实际 {err:?}"
-            );
+                .expect("单帧畸形输入不得升级为致命错误");
+            assert!(matches!(out, DecodeOutput::NeedKeyframe), "实际 {out:?}");
+            assert!(dec.needs_keyframe());
+            assert_eq!(dec.invalid_frame_drops(), before_drops + 1);
+            // 2-deep submit_decode 路径同样可恢复，不杀死解码线程。
+            let sub = dec
+                .submit_decode(10, &garbage, FrameKind::P, Timestamp(10_000_000))
+                .expect("submit_decode 遇单帧畸形不得升级为致命错误");
+            assert_eq!(sub, rc_decode::DecodeSubmitStatus::NeedKeyframe);
         }
 
-        // kind 谎报：声明 IDR 但无 IDR slice / 声明 P 但含 IDR slice。
-        let err = dec
-            .decode(&frame_of(0x41), FrameKind::Idr, Timestamp(10_000_000))
-            .expect_err("谎报必须被拒");
-        assert!(matches!(err, Error::InvalidFrame(_)));
-        let err = dec
-            .decode(&frame_of(0x65), FrameKind::P, Timestamp(10_000_000))
-            .expect_err("谎报必须被拒");
-        assert!(matches!(err, Error::InvalidFrame(_)));
+        // kind 谎报：声明 IDR 但无 IDR slice / 声明 P 但含 IDR slice -> 丢帧断链返 NeedKeyframe，不终止会话。
+        let before_drops = dec.invalid_frame_drops();
+        assert!(matches!(
+            dec.decode(&frame_of(0x41), FrameKind::Idr, Timestamp(10_000_000)),
+            Ok(DecodeOutput::NeedKeyframe)
+        ));
+        assert!(matches!(
+            dec.decode(&frame_of(0x65), FrameKind::P, Timestamp(10_000_000)),
+            Ok(DecodeOutput::NeedKeyframe)
+        ));
+        assert_eq!(dec.invalid_frame_drops(), before_drops + 2);
+        assert!(dec.needs_keyframe());
 
         // 不带参数集的 IDR（无会话可沿用）：无法引导 → NeedKeyframe。
         match dec
@@ -154,19 +162,26 @@ mod gates_no_gpu {
             dec.decode(&hevc_idr, FrameKind::Idr, Timestamp(10_000_000)),
             Ok(DecodeOutput::NeedKeyframe)
         ));
-        assert!(dec
-            .decode(&hevc_p, FrameKind::Idr, Timestamp(10_000_000))
-            .is_err());
-        assert!(dec
-            .decode(&hevc_idr, FrameKind::P, Timestamp(10_000_000))
-            .is_err());
-        assert!(dec
-            .decode(
+        // kind 谎报与截断短 NAL：丢帧断链并请求关键帧，绝不升级为致命错误终止会话。
+        let before_drops = dec.invalid_frame_drops();
+        assert!(matches!(
+            dec.decode(&hevc_p, FrameKind::Idr, Timestamp(10_000_000)),
+            Ok(DecodeOutput::NeedKeyframe)
+        ));
+        assert!(matches!(
+            dec.decode(&hevc_idr, FrameKind::P, Timestamp(10_000_000)),
+            Ok(DecodeOutput::NeedKeyframe)
+        ));
+        assert!(matches!(
+            dec.decode(
                 &[0x00, 0x00, 0x00, 0x01, 0x26],
                 FrameKind::Idr,
                 Timestamp(10_000_000)
-            )
-            .is_err());
+            ),
+            Ok(DecodeOutput::NeedKeyframe)
+        ));
+        assert_eq!(dec.invalid_frame_drops(), before_drops + 3);
+        assert!(dec.needs_keyframe());
 
         // 2-deep 流水线解码门禁：支持流水线、未见 IDR 时 submit_decode 返回 NeedKeyframe。
         assert!(dec.supports_pipelined_decode());
@@ -264,20 +279,26 @@ mod gates_no_gpu {
             dec.decode(&av1_idr_no_seq, FrameKind::Idr, Timestamp(10_000_000)),
             Ok(DecodeOutput::NeedKeyframe)
         ));
-        // kind 谎报拒绝
+        // kind 谎报、畸形 OBU（forbidden bit = 1）及缺 size field 的 OBU：均降级为可恢复 NeedKeyframe，不杀会话。
+        let before_drops = dec.invalid_frame_drops();
         assert!(matches!(
             dec.decode(&av1_p, FrameKind::Idr, Timestamp(10_000_000)),
-            Err(Error::InvalidFrame(_))
+            Ok(DecodeOutput::NeedKeyframe)
         ));
         assert!(matches!(
             dec.decode(&av1_idr_no_seq, FrameKind::P, Timestamp(10_000_000)),
-            Err(Error::InvalidFrame(_))
+            Ok(DecodeOutput::NeedKeyframe)
         ));
-        // 畸形 OBU（forbidden bit = 1）拒绝
         assert!(matches!(
             dec.decode(&[0xb2, 0x01, 0x00], FrameKind::Idr, Timestamp(10_000_000)),
-            Err(Error::InvalidFrame(_))
+            Ok(DecodeOutput::NeedKeyframe)
         ));
+        // 缺 obu_has_size_field (0x30 = OBU_FRAME, has_size=0) 同样丢帧请求关键帧而非终止会话。
+        assert!(matches!(
+            dec.decode(&[0x30, 0x10, 0xaa], FrameKind::Idr, Timestamp(10_000_000)),
+            Ok(DecodeOutput::NeedKeyframe)
+        ));
+        assert_eq!(dec.invalid_frame_drops(), before_drops + 4);
         // deadline 预检超时
         assert!(matches!(
             dec.decode(&av1_p, FrameKind::P, Timestamp(1_000)),
@@ -285,8 +306,8 @@ mod gates_no_gpu {
         ));
 
         // 带合法 Sequence Header + KEY_FRAME：
-        // - 超出 max_resolution 在进 FFI 前报 InvalidFrame；
-        // - 在不支持 AV1 硬解的机器（如 M1/M2）上明确返回 Error::Decoder 且不崩溃。
+        // - 超出 max_resolution 在进 FFI 前拦截并返可恢复 NeedKeyframe（不杀会话）；
+        // - 在不支持 AV1 硬解的机器（如 M1/M2）上仍明确返回 Error::Decoder 供上层触发 codec 降级。
         let seq_payload = crate::av1_obu::tests_helper_seq_payload(1920, 1080, 8, 0, false);
         let mut idr_with_seq = Vec::new();
         idr_with_seq.push((crate::av1_obu::OBU_SEQUENCE_HEADER << 3) | 0x02);
@@ -302,8 +323,10 @@ mod gates_no_gpu {
         .expect("small AV1 config valid");
         assert!(matches!(
             small_dec.decode(&idr_with_seq, FrameKind::Idr, Timestamp(10_000_000)),
-            Err(Error::InvalidFrame(ref msg)) if msg.contains("1920x1080")
+            Ok(DecodeOutput::NeedKeyframe)
         ));
+        assert_eq!(small_dec.invalid_frame_drops(), 1);
+        assert!(small_dec.needs_keyframe());
 
         if !hw_av1 {
             let err = dec
@@ -317,30 +340,50 @@ mod gates_no_gpu {
     }
 
     #[test]
-    fn custom_block_buffer_zero_copy_recycles_vec_on_drop_and_rejects_empty() {
+    fn custom_block_buffer_zero_copy_recycles_box_and_vec_without_arc_cycle() {
         let pool = crate::ffi::block_buf::new_buffer_pool();
-        let mut buf = Vec::with_capacity(4096);
-        buf.extend_from_slice(&[0xABu8; 512]);
-        let ptr_addr = buf.as_ptr() as usize;
+        let mut owned = crate::ffi::block_buf::new_scratch_block();
+        owned.buf.reserve(4096);
+        owned.buf.extend_from_slice(&[0xABu8; 512]);
+        let box_addr = (&*owned as *const crate::ffi::block_buf::OwnedBlock) as usize;
+        let vec_addr = owned.buf.as_ptr() as usize;
 
-        let block = crate::ffi::block_buf::create_block_buffer_owned(buf, &pool)
+        let block = crate::ffi::block_buf::create_block_buffer_owned(owned, &pool)
             .expect("create_block_buffer_owned should succeed");
         assert!(pool.lock().unwrap().is_empty());
+        assert_eq!(
+            std::sync::Arc::strong_count(&pool),
+            2,
+            "在途 CMBlockBuffer 应持有 1 份 pool Arc"
+        );
         drop(block);
 
-        let reused = crate::ffi::block_buf::take_scratch_buffer(&pool);
         assert_eq!(
-            reused.as_ptr() as usize,
-            ptr_addr,
-            "释放后底层内存应原样回收入池"
+            std::sync::Arc::strong_count(&pool),
+            1,
+            "回收入池后 OwnedBlock 必须拆掉 pool 引用，杜绝 Arc 循环引用泄漏"
         );
-        assert_eq!(reused.len(), 0);
-        assert!(reused.capacity() >= 4096);
+        let reused = crate::ffi::block_buf::take_scratch_block(&pool);
+        assert_eq!(
+            (&*reused as *const crate::ffi::block_buf::OwnedBlock) as usize,
+            box_addr,
+            "释放后 Box<OwnedBlock> 外壳地址应原样复用（零每帧 Box 堆分配）"
+        );
+        assert_eq!(
+            reused.buf.as_ptr() as usize,
+            vec_addr,
+            "释放后 Vec<u8> 底层缓冲地址应原样复用"
+        );
+        assert_eq!(reused.buf.len(), 0);
+        assert!(reused.buf.capacity() >= 4096);
 
+        // 空样本缓冲拒绝并归还池中（无泄漏）。
         assert!(
-            crate::ffi::block_buf::create_block_buffer_owned(Vec::new(), &pool).is_err(),
+            crate::ffi::block_buf::create_block_buffer_owned(reused, &pool).is_err(),
             "空样本缓冲应明确拒绝"
         );
+        assert_eq!(std::sync::Arc::strong_count(&pool), 1);
+        assert_eq!(pool.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -355,42 +398,126 @@ mod gates_no_gpu {
     }
 
     #[test]
-    fn h264_pps_only_change_triggers_format_rebuild() {
-        let mut dec = VtDecoder::new(VtDecoderConfig::default()).expect("配置合法");
-        let sps = [0x67, 0x42, 0x00, 0x1e, 0x9a];
-        let pps1 = [0x68, 0xce, 0x38, 0x80];
-        let pps2 = [0x68, 0xce, 0x3c, 0x80];
+    fn parseable_frame_with_corrupt_h264_and_hevc_param_sets_recovers_without_fatal() {
+        // Issue #4 验收核心：注入“可按 Annex-B 切分但参数集内容非法”的帧：
+        // CMVideoFormatDescriptionCreateFrom{H264,HEVC}ParameterSets 失败不得升级为致命 Error，
+        // 必须丢帧、记日志并返回 NeedKeyframe。
+        let mut h264_dec = VtDecoder::new(VtDecoderConfig::default()).expect("配置合法");
+        let sps_bad = [0x67, 0x42, 0x00, 0x1e, 0x9a];
+        let pps_bad = [0x68, 0xce, 0x3c, 0x80];
         let idr_slice = [0x65, 0x88, 0x84, 0x21, 0x00];
 
-        let mut frame_same = Vec::new();
-        for nal in [&sps[..], &pps1[..], &idr_slice[..]] {
-            frame_same.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
-            frame_same.extend_from_slice(nal);
+        let mut bad_h264_idr = Vec::new();
+        for nal in [&sps_bad[..], &pps_bad[..], &idr_slice[..]] {
+            bad_h264_idr.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+            bad_h264_idr.extend_from_slice(nal);
         }
+        let out = h264_dec
+            .decode(&bad_h264_idr, FrameKind::Idr, Timestamp(10_000_000))
+            .expect("损坏 H.264 参数集不得终止整条会话");
+        assert!(matches!(out, DecodeOutput::NeedKeyframe));
+        assert!(h264_dec.needs_keyframe());
+        assert_eq!(h264_dec.invalid_frame_drops(), 1);
+        assert_eq!(h264_dec.submitted_frames(), 0, "未建会话不应消耗提交帧号");
 
-        let mut frame_pps_changed = Vec::new();
-        for nal in [&sps[..], &pps2[..], &idr_slice[..]] {
-            frame_pps_changed.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
-            frame_pps_changed.extend_from_slice(nal);
+        // 2-deep submit_decode 路径同样可恢复。
+        let sub = h264_dec
+            .submit_decode(1, &bad_h264_idr, FrameKind::Idr, Timestamp(10_000_000))
+            .expect("submit_decode 遇损坏 H.264 参数集不得终止会话");
+        assert_eq!(sub, rc_decode::DecodeSubmitStatus::NeedKeyframe);
+        assert_eq!(h264_dec.invalid_frame_drops(), 2);
+
+        // HEVC 损坏 VPS/SPS/PPS 同理：走可恢复 NeedKeyframe，不杀会话。
+        let mut hevc_dec = VtDecoder::new(VtDecoderConfig {
+            codec: Codec::Hevc,
+            ..VtDecoderConfig::default()
+        })
+        .expect("HEVC 配置合法");
+        let mut bad_hevc_idr = Vec::new();
+        for nal in [
+            &[0x40, 0x01, 0xaa][..], // VPS
+            &[0x42, 0x01, 0xbb][..], // SPS
+            &[0x44, 0x01, 0xcc][..], // PPS
+            &[0x26, 0x01, 0xdd][..], // IDR_W_RADL
+        ] {
+            bad_hevc_idr.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+            bad_hevc_idr.extend_from_slice(nal);
         }
-
-        // 模拟已建会话的参数集键 (sps, pps1)，但保持 session=None 以便观察是否触发 rebuild 路径。
-        dec.set_test_session_params(crate::h264::build_params_key(&sps, &pps1).unwrap());
-
-        // 相同 SPS + 相同 PPS1：needs_rebuild=false -> 不触发格式重建，因 session=None 返回 NeedKeyframe。
         assert!(matches!(
-            dec.decode(&frame_same, FrameKind::Idr, Timestamp(10_000_000)),
+            hevc_dec.decode(&bad_hevc_idr, FrameKind::Idr, Timestamp(10_000_000)),
             Ok(DecodeOutput::NeedKeyframe)
         ));
+        assert!(hevc_dec.needs_keyframe());
+        assert_eq!(hevc_dec.invalid_frame_drops(), 1);
+    }
 
-        // 相同 SPS + 变更后 PPS2：needs_rebuild=true -> 进入 CMVideoFormatDescriptionCreateFromH264ParameterSets 重建分支。
-        let err = dec
-            .decode(&frame_pps_changed, FrameKind::Idr, Timestamp(10_000_000))
-            .expect_err("PPS 变更必须触发格式描述重建而非沿用旧参数集");
+    #[test]
+    fn pipelined_chain_break_epoch_prevents_older_in_flight_idr_from_masking_bad_frame() {
+        // 回归 R3：帧 1（submit_id=1，合法 IDR）在途时，帧 2（畸形 P 帧）在 submit_decode 被丢弃断链；
+        // 随后帧 1 回调完成不得错误恢复参考链（仅晚于断链水位的 submit_id=2 新 IDR 才恢复）。
+        let mut dec = VtDecoder::new(VtDecoderConfig::default()).expect("配置合法");
+        dec.test_advance_frame_id(1);
+        let sub = dec
+            .submit_decode(2, &[0x00, 0x65, 0x01], FrameKind::P, Timestamp(10_000_000))
+            .expect("坏帧不得致命");
+        assert_eq!(sub, rc_decode::DecodeSubmitStatus::NeedKeyframe);
         assert!(
-            matches!(err, Error::Decoder(ref msg) if msg.contains("CMVideoFormatDescriptionCreateFromH264ParameterSets")),
-            "期望命中格式描述重建路径，实际 {err:?}"
+            !dec.test_apply_idr_completion_epoch(1),
+            "早于坏帧断链水位的旧在途 IDR（submit_id=1）不得恢复参考链"
         );
+        assert!(dec.needs_keyframe());
+        assert!(
+            dec.test_apply_idr_completion_epoch(2),
+            "晚于断链水位的新 IDR（submit_id=2）必须恢复参考链"
+        );
+        assert!(!dec.needs_keyframe());
+    }
+
+    #[test]
+    fn submit_failure_p_frame_recovers_and_idr_escalates_only_after_threshold() {
+        let mut dec = VtDecoder::new(VtDecoderConfig::default()).expect("配置合法");
+        let now = std::time::Instant::now();
+        // P 帧提交失败（含 session_invalid）直接可恢复 NeedKeyframe，不终止会话。
+        let p_res = dec.handle_decode_failure(
+            crate::ffi::DecodeFailure::Failed {
+                msg: "OSStatus -12903".into(),
+                session_invalid: true,
+            },
+            false,
+            false,
+            now,
+            now,
+        );
+        assert!(matches!(p_res, Ok(DecodeOutput::NeedKeyframe)));
+        assert!(dec.needs_keyframe());
+
+        // IDR 提交失败前 4 次走 NeedKeyframe 恢复，第 5 次才上升为致命 Error::Decoder。
+        for attempt in 1..5u32 {
+            let res = dec.handle_decode_failure(
+                crate::ffi::DecodeFailure::Failed {
+                    msg: format!("submit fail #{attempt}"),
+                    session_invalid: false,
+                },
+                true,
+                false,
+                now,
+                now,
+            );
+            assert!(matches!(res, Ok(DecodeOutput::NeedKeyframe)));
+        }
+        let err = dec
+            .handle_decode_failure(
+                crate::ffi::DecodeFailure::Failed {
+                    msg: "submit fail #5".into(),
+                    session_invalid: false,
+                },
+                true,
+                false,
+                now,
+                now,
+            )
+            .expect_err("连续 5 次 IDR 提交失败必须上升为致命错误");
+        assert!(err.is_fatal());
     }
 
     #[test]
@@ -512,13 +639,93 @@ mod gates_no_gpu {
     }
 
     #[test]
+    fn h264_oversized_sps_with_scaling_matrix_is_rejected_recoverably_before_vt() {
+        // 回归 #2.2 + #1：带 seq_scaling_matrix_present_flag=1 的 High Profile 4K (3840x2160) SPS
+        // 喂给 max_resolution=1280x720 的解码器：必须被尺寸上限拦截（绝不静默跳过建会话），
+        // 且降级为可恢复 NeedKeyframe（绝不升级为 fatal 终止会话）。
+        let mut sps_bits = Vec::new();
+        let mut cur: u8 = 0;
+        let mut bit_cnt: u8 = 0;
+        let mut push_bits = |val: u32, n: u8| {
+            for i in (0..n).rev() {
+                cur = (cur << 1) | (((val >> i) & 1) as u8);
+                bit_cnt += 1;
+                if bit_cnt == 8 {
+                    sps_bits.push(cur);
+                    cur = 0;
+                    bit_cnt = 0;
+                }
+            }
+        };
+        let push_ue = |v: u32, push: &mut dyn FnMut(u32, u8)| {
+            let mut k = 0u8;
+            while ((v + 1) >> k) > 1 {
+                k += 1;
+            }
+            push(0, k);
+            push(1, 1);
+            if k > 0 {
+                push(v + 1, k);
+            }
+        };
+        push_bits(100, 8); // High profile
+        push_bits(0, 8);
+        push_bits(51, 8);
+        push_ue(0, &mut push_bits); // sps_id
+        push_ue(1, &mut push_bits); // chroma_format_idc = 1 (4:2:0)
+        push_ue(0, &mut push_bits); // bit_depth_luma
+        push_ue(0, &mut push_bits); // bit_depth_chroma
+        push_bits(0, 1); // qpprime_y_zero_transform_bypass
+        push_bits(1, 1); // seq_scaling_matrix_present_flag = 1
+        for _ in 0..8 {
+            push_bits(0, 1); // 8 lists absent
+        }
+        push_ue(0, &mut push_bits); // log2_max_frame_num
+        push_ue(2, &mut push_bits); // poc_type = 2
+        push_ue(1, &mut push_bits); // max_num_ref_frames
+        push_bits(0, 1);
+        push_ue(239, &mut push_bits); // 3840
+        push_ue(134, &mut push_bits); // 2160
+        push_bits(1, 1); // frame_mbs_only
+        push_bits(1, 1); // direct_8x8
+        push_bits(0, 1); // no crop
+        if bit_cnt > 0 {
+            sps_bits.push(cur << (8 - bit_cnt));
+        }
+
+        let mut sps_nal = vec![0x67];
+        sps_nal.extend_from_slice(&sps_bits);
+        assert_eq!(crate::h264::sps_dimensions(&sps_nal), Some((3840, 2160)));
+
+        let pps_nal = [0x68, 0xce, 0x3c, 0x80];
+        let idr_nal = [0x65, 0x88, 0x84, 0x21, 0x00];
+        let mut frame = Vec::new();
+        for nal in [sps_nal.as_slice(), &pps_nal, &idr_nal] {
+            frame.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+            frame.extend_from_slice(nal);
+        }
+
+        let mut small_dec = VtDecoder::new(VtDecoderConfig {
+            max_resolution: Resolution::new(1280, 720),
+            ..VtDecoderConfig::default()
+        })
+        .expect("配置合法");
+        let out = small_dec
+            .decode(&frame, FrameKind::Idr, Timestamp(10_000_000))
+            .expect("超限分辨率 SPS 应可恢复丢帧而非杀会话");
+        assert!(matches!(out, DecodeOutput::NeedKeyframe));
+        assert!(small_dec.needs_keyframe());
+        assert_eq!(small_dec.invalid_frame_drops(), 1);
+        assert_eq!(small_dec.submitted_frames(), 0);
+    }
+
+    #[test]
     fn decode_watchdog_timeout_invalidates_session_for_bounded_rebuild() {
         let mut dec = VtDecoder::new(VtDecoderConfig {
             codec: Codec::Hevc,
             ..VtDecoderConfig::default()
         })
         .expect("HEVC 配置合法");
-        dec.set_test_session_params(vec![1, 2, 3]);
         let now = std::time::Instant::now();
         let err = dec
             .handle_decode_failure(

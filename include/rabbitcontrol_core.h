@@ -156,8 +156,12 @@ bool rc_apple_media_frame_take_raw(RcAppleFrame *out);
 
 /// 取走最新帧(所有权转移):{"ptr": u64, "width", "height", "seq"},无帧返回 {}。
 /// ptr 即 CVPixelBufferRef;用毕必须调 rc_apple_media_frame_release。
-/// 返回字符串用毕调 rc_string_free 释放(同一分配器)。
+/// 返回字符串用毕调 rc_apple_media_string_free 或 rc_string_free 释放(同一分配器)。
 char *rc_apple_media_frame_take(void);
+
+/// 释放 `rc_apple_media_frame_take` / `rc_apple_media_stats` / `rc_apple_clipboard_take` 返回的
+/// Rust 侧字符串缓冲区（NULL 安全；在合并 xcframework 中与 `rc_string_free` 等价）。
+void rc_apple_media_string_free(char *ptr);
 
 /// 释放帧(仅限 rc_apple_media_frame_take / rc_apple_media_frame_take_raw 取走的 ptr,每帧一次)。
 void rc_apple_media_frame_release(uint64_t ptr);
