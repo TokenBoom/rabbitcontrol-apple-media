@@ -245,9 +245,10 @@ impl VtDecoder {
                     return Ok(DecodeOutput::NeedKeyframe);
                 }
                 self.consecutive_idr_failures = self.consecutive_idr_failures.saturating_add(1);
+                // 无论瞬态重试还是达到连续失败阈值，都绝不保留可能已失效/休眠报废的 VTDecompressionSession，
+                // 避免后续同参数集 IDR 命中 ParamAction::Reuse 反复喂给死会话陷入 4Hz 黑屏风暴。
+                self.session = None;
                 if self.consecutive_idr_failures < Self::MAX_CONSECUTIVE_IDR_FAILURES {
-                    // 瞬态 IDR 回调错误：有界丢弃可能异常的会话，等待下一张带参数集的 IDR 原地重建。
-                    self.session = None;
                     self.warn_limiter.warn(self.cfg.codec, &msg);
                     Ok(DecodeOutput::NeedKeyframe)
                 } else {
@@ -269,8 +270,8 @@ impl VtDecoder {
                     return Ok(DecodeOutput::NeedKeyframe);
                 }
                 self.consecutive_idr_failures = self.consecutive_idr_failures.saturating_add(1);
+                self.session = None;
                 if self.consecutive_idr_failures < Self::MAX_CONSECUTIVE_IDR_FAILURES {
-                    self.session = None;
                     self.warn_limiter.warn(self.cfg.codec, &msg);
                     Ok(DecodeOutput::NeedKeyframe)
                 } else {
@@ -387,6 +388,9 @@ impl Decoder for VtDecoder {
             self.session = None;
             self.mark_chain_broken();
         }
+        // 显式 flush 表示调用方执行恢复/切流，重置连续 IDR 失败计数避免从休眠或错误中恢复后
+        // 陷入“首次重试立即 >= MAX_CONSECUTIVE_IDR_FAILURES”的永久 4Hz 黑屏循环。
+        self.consecutive_idr_failures = 0;
         Ok(())
     }
 

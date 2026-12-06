@@ -518,6 +518,21 @@ mod gates_no_gpu {
             )
             .expect_err("连续 5 次 IDR 提交失败必须上升为致命错误");
         assert!(err.is_fatal());
+
+        // STAB-P0-12 回归：连续 5 次失败后 flush() 必须重置失败计数并允许下一次恢复重试
+        // （不再永久卡死在 fatal 4Hz IDR 风暴）。
+        dec.flush().expect("flush 应成功");
+        let after_flush = dec.handle_decode_failure(
+            crate::ffi::DecodeFailure::Callback("transient after wake".into()),
+            true,
+            false,
+            now,
+            now,
+        );
+        assert!(
+            matches!(after_flush, Ok(DecodeOutput::NeedKeyframe)),
+            "flush 后应恢复为可重试 NeedKeyframe，而非立刻致命失败"
+        );
     }
 
     #[test]
