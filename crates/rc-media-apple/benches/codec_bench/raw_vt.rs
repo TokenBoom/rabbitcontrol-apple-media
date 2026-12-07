@@ -359,7 +359,7 @@ impl PixelPool {
                         2 => (96u8, 162u8),
                         _ => (128u8, 128u8),
                     };
-                    for pair in row.chunks_exact_mut(2) {
+                    for pair in row.as_chunks_mut::<2>().0 {
                         pair[0] = cb;
                         pair[1] = cr;
                     }

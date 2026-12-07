@@ -62,9 +62,9 @@ impl RateLimitedWarn {
         let now = Instant::now();
         let should_emit = self.total <= 5
             || self.suppressed >= 100
-            || self.last_logged.map_or(true, |prev| {
-                now.saturating_duration_since(prev) >= Duration::from_secs(5)
-            });
+            || self
+                .last_logged
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(5));
         if should_emit {
             let sup = std::mem::take(&mut self.suppressed);
             self.last_logged = Some(now);

@@ -447,7 +447,10 @@ impl AudioPlayer for AppleAudioPlayer {
         }
         if frame.sample_rate != self.sample_rate
             || frame.channels != self.channels
-            || frame.samples.len() % usize::from(self.channels) != 0
+            || !frame
+                .samples
+                .len()
+                .is_multiple_of(usize::from(self.channels))
         {
             return Err("audio frame format mismatch".into());
         }
@@ -629,7 +632,10 @@ impl AudioPlayer for SessionAudioOutput {
             return Ok(());
         }
         if (frame.sample_rate, frame.channels) != self.format
-            || frame.samples.len() % usize::from(self.format.1) != 0
+            || !frame
+                .samples
+                .len()
+                .is_multiple_of(usize::from(self.format.1))
         {
             return Err("audio frame format mismatch".into());
         }

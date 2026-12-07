@@ -214,24 +214,14 @@ fn optional_vt_key(
 /// `kVTDecompressionPropertyKey_OutputPoolRequestedMinimumBufferCount`（Optional）。
 pub(crate) fn optional_output_pool_min_buffers_key() -> Option<*const CFString> {
     static KEY: OnceLock<Option<usize>> = OnceLock::new();
-    const SYM: &CStr = match CStr::from_bytes_with_nul(
-        b"kVTDecompressionPropertyKey_OutputPoolRequestedMinimumBufferCount\0",
-    ) {
-        Ok(s) => s,
-        Err(_) => panic!("valid CStr"),
-    };
+    const SYM: &CStr = c"kVTDecompressionPropertyKey_OutputPoolRequestedMinimumBufferCount";
     optional_vt_key(&KEY, SYM)
 }
 
 /// `kVTDecompressionPropertyKey_AllowBitstreamToChangeFrameDimensions`（Optional）。
 pub(crate) fn optional_allow_dim_change_key() -> Option<*const CFString> {
     static KEY: OnceLock<Option<usize>> = OnceLock::new();
-    const SYM: &CStr = match CStr::from_bytes_with_nul(
-        b"kVTDecompressionPropertyKey_AllowBitstreamToChangeFrameDimensions\0",
-    ) {
-        Ok(s) => s,
-        Err(_) => panic!("valid CStr"),
-    };
+    const SYM: &CStr = c"kVTDecompressionPropertyKey_AllowBitstreamToChangeFrameDimensions";
     optional_vt_key(&KEY, SYM)
 }
 

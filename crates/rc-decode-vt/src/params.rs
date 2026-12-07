@@ -75,9 +75,7 @@ pub(crate) fn resolve_hevc_params_action<'a>(
     content_is_idr: bool,
 ) -> ParamAction<(&'a [u8], &'a [u8], &'a [u8])> {
     let all_present_match = |cv: &[u8], cs: &[u8], cp: &[u8]| {
-        vps.map_or(true, |v| v == cv)
-            && sps.map_or(true, |s| s == cs)
-            && pps.map_or(true, |p| p == cp)
+        vps.is_none_or(|v| v == cv) && sps.is_none_or(|s| s == cs) && pps.is_none_or(|p| p == cp)
     };
     if !content_is_idr {
         if vps.is_none() && sps.is_none() && pps.is_none() {
@@ -112,7 +110,7 @@ pub(crate) fn resolve_hevc_params_action<'a>(
             Some((cv, cs, cp)) => {
                 if all_present_match(cv, cs, cp) {
                     ParamAction::Reuse
-                } else if vps.map_or(true, |v| v == cv) && sps.map_or(true, |s| s == cs) {
+                } else if vps.is_none_or(|v| v == cv) && sps.is_none_or(|s| s == cs) {
                     if let Some(p) = pps {
                         ParamAction::Rebuild((cv, cs, p))
                     } else {
