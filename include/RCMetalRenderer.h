@@ -29,9 +29,9 @@ API_AVAILABLE(ios(13.0))
 - (instancetype)init NS_UNAVAILABLE;
 
 /// Configures `view` with this renderer's `device`, `MTLPixelFormatBGRA8Unorm`,
-/// and `framebufferOnly = YES` (optimal for tile-based Apple GPUs when readback
-/// is not needed). Call once during view setup; `drawFrame:` will not silently
-/// overwrite `view.framebufferOnly`.
+/// `framebufferOnly = YES`, and an explicit `kCGColorSpaceSRGB` colorspace on
+/// its backing `CAMetalLayer` (matching the sRGB/BT.709 capture contract). Call
+/// once during view setup; `drawFrame:` will not silently overwrite `view.framebufferOnly`.
 - (void)configureView:(MTKView *)view NS_SWIFT_NAME(configure(view:));
 
 /// An absent frame clears the drawable. Returns `NO` on pixel-format/device

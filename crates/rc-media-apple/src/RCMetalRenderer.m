@@ -1,4 +1,6 @@
 #import "RCMetalRenderer.h"
+#import <CoreGraphics/CoreGraphics.h>
+#import <QuartzCore/CAMetalLayer.h>
 #import <math.h>
 #import <os/log.h>
 
@@ -55,7 +57,7 @@ static inline BOOL RCViewportCoversDrawable(CGRect viewport, NSUInteger drawable
         "                      texture2d<float> chroma [[texture(1)]], constant bool& full [[buffer(0)]]) {\n"
         "    constexpr sampler s(filter::linear);\n"
         "    float y = luma.sample(s,in.uv).r;\n"
-        "    float2 uv = chroma.sample(s,in.uv).rg - 0.5;\n"
+        "    float2 uv = chroma.sample(s,in.uv).rg - (128.0 / 255.0);\n"
         "    if (!full) { y = (y-16.0/255)*(255.0/219); uv *= 255.0/224; }\n"
         "    return float4(y+1.5748*uv.y, y-0.1873*uv.x-0.4681*uv.y, y+1.8556*uv.x, 1);\n"
         "}\n";
@@ -82,6 +84,13 @@ static inline BOOL RCViewportCoversDrawable(CGRect viewport, NSUInteger drawable
     view.device = _device;
     view.colorPixelFormat = kRCMetalRendererPixelFormat;
     view.framebufferOnly = YES;
+    if ([view.layer isKindOfClass:[CAMetalLayer class]]) {
+        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (srgb) {
+            ((CAMetalLayer *)view.layer).colorspace = srgb;
+            CGColorSpaceRelease(srgb);
+        }
+    }
 }
 
 - (id<MTLTexture>)texture:(CVPixelBufferRef)frame plane:(size_t)i
