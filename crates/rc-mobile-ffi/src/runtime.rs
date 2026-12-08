@@ -604,7 +604,9 @@ struct ConnectReq {
     connection_mode: rc_client_core::app_prefs::ConnectionMode,
     #[serde(default)]
     force_relay: bool,
+    /// 历史兼容字段（反序列化容忍旧版 JSON 传入 `false`，底层全路径强制 mTLS 1.3）。
     #[serde(default)]
+    #[allow(dead_code)]
     encrypt_connection: Option<bool>,
     /// LAN 直连首选地址(调用方从局域网发现匹配得到,可选加速;兼容旧单地址字段)。
     #[serde(default)]
@@ -620,7 +622,7 @@ impl ConnectReq {
     fn into_ui_config(
         self,
         grant: Option<rc_client_core::signal_client::ConnectGrant>,
-        encrypt_connection: bool,
+        _encrypt_connection: bool,
         mtls_config: Option<SessionMtlsBundle>,
         owner_signer: Option<Arc<dyn rc_session::auth::OwnerTicketSigner>>,
     ) -> UiSessionConfig {
@@ -668,7 +670,8 @@ impl ConnectReq {
             force_relay: self.force_relay
                 || self.connection_mode == rc_client_core::app_prefs::ConnectionMode::TcpRelay,
             relay_grant: grant,
-            encrypt_connection,
+            // 全路径强制 mTLS 1.3，不接受降级为 false
+            encrypt_connection: true,
             mtls_config,
             owner_signer,
             lan_direct_addr: primary_lan_addr,
@@ -858,15 +861,15 @@ pub extern "C" fn rc_runtime_connect(json: *const c_char) -> *mut c_char {
                 FfiError::from_ui_error(format!("连接请求: {detail}"), kind, ui_error)
             })?;
 
-            // mTLS 证书束(加密连接;外部认证或显式开启加密但无证书时强制拒绝)
+            // mTLS 证书束（全路径强制 mTLS 1.3，任一前置缺失一律 fail-closed 拒绝连接）
             let mtls = build_mtls_bundle_parts(&rt.auth, &rt.cert_manager, &grant.target_id);
-            if (rt.external_auth || req.encrypt_connection == Some(true)) && mtls.is_none() {
+            if mtls.is_none() {
                 return Err(FfiError::resolved(
                     codes::PKI_CERT_MISSING,
                     "缺少可信设备证书，已停止连接。请测试服务器连接后重新登录。",
                 ));
             }
-            let encrypt = req.encrypt_connection.unwrap_or(mtls.is_some());
+            let encrypt = true;
 
             // 同账号免密票据签名器
             let owner_signer = grant.owner_grant.as_ref().and_then(|g| {
@@ -895,7 +898,7 @@ pub extern "C" fn rc_runtime_connect(json: *const c_char) -> *mut c_char {
     })
 }
 
-/// 按桌面端同构逻辑组装 mTLS 证书束;任一前置缺失返回 None(降级不加密)。
+/// 按桌面端同构逻辑组装 mTLS 证书束；任一前置缺失返回 None（调用方须 fail-closed 返回 PKI_CERT_MISSING）。
 fn build_mtls_bundle_parts(
     auth: &AuthSessionManager,
     cert_manager: &CertManager,

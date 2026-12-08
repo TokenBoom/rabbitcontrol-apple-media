@@ -20,6 +20,8 @@ pub mod auth;
 pub(crate) mod ffi_guard;
 pub mod runtime;
 pub mod session;
+#[cfg(test)]
+pub(crate) mod test_mtls;
 pub mod tools;
 pub mod ui_error;
 

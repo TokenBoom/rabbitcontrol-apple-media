@@ -167,10 +167,13 @@ fn lock_remote_screen_requires_connected_writable_control_session() {
     use std::net::SocketAddr;
     use std::time::Duration;
 
-    // Open an unconnected watch-only session -> LockRemoteScreen must be rejected with SESSION_DISCONNECTED / TOOL_FORBIDDEN.
+    // Open an unconnected watch-only session (with test mTLS bundle against blackhole address
+    // so the worker stays running instead of failing closed immediately) -> LockRemoteScreen
+    // must be rejected with SESSION_DISCONNECTED / TOOL_FORBIDDEN.
     let handle = SessionHandle::try_spawn(UiSessionConfig {
         connect_addr: SocketAddr::from(([192, 0, 2, 1], 9901)),
         watch_only: true,
+        mtls_config: Some(crate::test_mtls::ephemeral_mtls_bundle("123456789")),
         ..UiSessionConfig::default()
     })
     .expect("spawn test session");

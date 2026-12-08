@@ -467,11 +467,16 @@ fn session_command_and_display_config_support_av1() {
     }
 
     // 2) rc_session_command 对活跃会话接受 {"type":"set_codec","codec":"av1"}
-    let open_req = CString::new(r#"{"connect_addr":"127.0.0.1:1"}"#).unwrap();
-    let open_val = take_json(rc_session_open(open_req.as_ptr()));
-    let sid = open_val["session_id"]
-        .as_u64()
-        .expect("rc_session_open must return session_id");
+    //    使用黑洞地址 + 临时 mTLS 证书束，避免无证 10µs fail-closed 导致竞态触发 SESSION_DISCONNECTED
+    let handle = rc_client_core::session_bridge::SessionHandle::try_spawn(
+        rc_client_core::session_bridge::UiSessionConfig {
+            connect_addr: std::net::SocketAddr::from(([192, 0, 2, 1], 9901)),
+            mtls_config: Some(crate::test_mtls::ephemeral_mtls_bundle("123456789")),
+            ..rc_client_core::session_bridge::UiSessionConfig::default()
+        },
+    )
+    .expect("spawn blackhole mTLS test session");
+    let sid = crate::session::register_session(handle, false, false);
 
     let av1_cmd = CString::new(format!(
         r#"{{"session_id":{sid},"command":{{"type":"set_codec","codec":"av1"}}}}"#

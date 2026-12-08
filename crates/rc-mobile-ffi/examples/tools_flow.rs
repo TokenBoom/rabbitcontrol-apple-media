@@ -1,5 +1,6 @@
-//! 工具通道联调:直连会话 → 终端开/输入/输出收割 → 文件列目录。
-//! 前置:rc-cli host 运行在 127.0.0.1:9901。
+//! 工具通道联调示例：演示 C ABI 调用顺序（会话打开 → 终端 → 文件列目录 → 端口映射）。
+//! 注意：核心仓已全路径强制 mTLS 1.3，不带设备证书束调用 `rc_session_open` 将 fail-closed 返回
+//! `pki.cert_missing`；真实环境请经 `rc_runtime_connect` 携带已认证设备证书建立会话。
 use std::ffi::CString;
 use std::os::raw::c_char;
 

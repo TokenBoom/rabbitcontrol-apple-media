@@ -1,5 +1,6 @@
-//! 端到端验证:直连本机 rc-cli host,开会话,验证 VT 解码出帧。
-//! 运行前先启动:rc-cli host --backend real --listen 0.0.0.0:9901 --approval auto --duration 300s
+//! 端到端验证示例：演示 `rc_apple_media_init` + FFI 帧泵调用流程。
+//! 注意：核心仓已全路径强制 mTLS 1.3，不带设备证书束调用 `rc_session_open` 将 fail-closed 返回
+//! `pki.cert_missing`；真实联调请经 `rc_runtime_connect` 携带有效设备证书建立会话。
 use std::ffi::CString;
 
 fn call(

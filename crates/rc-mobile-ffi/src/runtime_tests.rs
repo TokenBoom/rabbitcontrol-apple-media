@@ -160,6 +160,10 @@ fn connect_req_supports_connection_mode_tools_only_force_relay_and_debug_log_tog
     .expect("valid JSON");
     assert_eq!(req.encrypt_connection, Some(false));
     let cfg = req.into_ui_config(None, false, None, None);
+    assert!(
+        cfg.encrypt_connection,
+        "encrypt_connection must remain forced true even when legacy JSON passes false"
+    );
     assert!(cfg.tools_only);
     assert_eq!(cfg.connection_mode, ConnectionMode::TcpRelay);
     assert!(cfg.force_relay);
@@ -173,6 +177,44 @@ fn connect_req_supports_connection_mode_tools_only_force_relay_and_debug_log_tog
     assert!(!cfg_p2p.force_relay);
 
     crate::rc_debug_log_set_enabled(false);
+}
+
+#[test]
+fn rc_session_open_without_mtls_fails_closed_with_pki_cert_missing() {
+    use crate::session::{rc_session_close, rc_session_open, rc_session_poll};
+    use rc_client_core::ui_error::codes;
+
+    let open_req = CString::new(r#"{"connect_addr":"192.0.2.1:9901"}"#).unwrap();
+    let open_val = take_json(rc_session_open(open_req.as_ptr()));
+    let sid = open_val["session_id"]
+        .as_u64()
+        .expect("rc_session_open should return session_id");
+
+    let poll_req = CString::new(format!(r#"{{"session_id":{sid}}}"#)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut ended_code: Option<String> = None;
+    while std::time::Instant::now() < deadline {
+        let poll_val = take_json(rc_session_poll(poll_req.as_ptr()));
+        if let Some(updates) = poll_val["updates"].as_array() {
+            for u in updates {
+                if u["kind"].as_str() == Some("ended") {
+                    ended_code = u["data"]["ui_error"]["code"].as_str().map(str::to_string);
+                    break;
+                }
+            }
+        }
+        if ended_code.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let _ = take_json(rc_session_close(poll_req.as_ptr()));
+    assert_eq!(
+        ended_code.as_deref(),
+        Some(codes::PKI_CERT_MISSING),
+        "rc_session_open without mTLS bundle must fail closed with PKI_CERT_MISSING"
+    );
 }
 
 #[test]
