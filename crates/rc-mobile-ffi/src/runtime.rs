@@ -128,7 +128,7 @@ struct InitRequest {
     external_auth: bool,
     /// 服务端主机(IP 或域名)。
     server_host: String,
-    #[serde(default)]
+    #[serde(default = "default_use_https")]
     use_https: bool,
     #[serde(default = "default_signal_port")]
     signal_port: u16,
@@ -155,6 +155,9 @@ fn default_relay_port() -> u16 {
 }
 fn default_api_port() -> u16 {
     21118
+}
+fn default_use_https() -> bool {
+    true
 }
 
 fn now_sec() -> u64 {
@@ -256,6 +259,11 @@ pub extern "C" fn rc_runtime_init(json: *const c_char) -> *mut c_char {
     catch_unwind_json(|| {
         let result: Result<serde_json::Value, FfiError> = (|| {
             let req: InitRequest = parse(json)?;
+            if !req.use_https {
+                return Err(FfiError::invalid_config(
+                    "已强制要求 HTTPS，禁止明文 HTTP 连接",
+                ));
+            }
             let data_dir = PathBuf::from(&req.data_dir);
             let certs_dir = data_dir.join("certs");
             let auth_path = data_dir.join("auth_session.json");
@@ -268,7 +276,7 @@ pub extern "C" fn rc_runtime_init(json: *const c_char) -> *mut c_char {
                 signal_port: req.signal_port,
                 relay_port: req.relay_port,
                 api_port: req.api_port,
-                use_https: req.use_https,
+                use_https: true,
                 ca_fingerprint_sha256: req.ca_fingerprint_sha256,
                 ca_cert_pem: req.ca_cert_pem,
                 server_auth_pubkey_hex: req.server_auth_pubkey_hex,

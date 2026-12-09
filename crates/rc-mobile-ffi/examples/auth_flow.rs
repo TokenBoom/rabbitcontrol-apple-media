@@ -1,4 +1,4 @@
-//! 本地服务端联调验证:注册 → 登录 → 设备列表(rc-server 需运行在 127.0.0.1:21118,plain http)
+//! 本地服务端联调验证:注册 → 登录 → 设备列表(rc-server 需运行在 127.0.0.1:21118,HTTPS TLS 1.3)
 use std::ffi::CString;
 
 fn call(
@@ -17,7 +17,7 @@ fn call(
 }
 
 fn main() {
-    let server = r#""server_host":"127.0.0.1","use_https":false"#;
+    let server = r#""server_host":"127.0.0.1","use_https":true"#;
     let probe = call(
         rc_mobile_ffi::auth::rc_server_probe,
         &format!("{{{server}}}"),

@@ -889,6 +889,8 @@ fn proxy_change_triggers_signal_reconnect_and_signal_stop_stops_held_arc() {
         enabled: true,
         server_host: "127.0.0.1".to_string(),
         signal_port: port,
+        use_https: true,
+        ca_cert_pem: Some(crate::test_mtls::ephemeral_mtls_bundle("test").ca_cert_pem),
         ..ServerConfig::default()
     };
     let handle = SignalClientHandle::spawn_with_options(

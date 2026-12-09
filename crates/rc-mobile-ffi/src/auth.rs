@@ -18,7 +18,7 @@ struct ServerParams {
     server_host: String,
     #[serde(default = "default_api_port")]
     api_port: u16,
-    #[serde(default)]
+    #[serde(default = "default_use_https")]
     use_https: bool,
     #[serde(default)]
     ca_cert_pem: Option<String>,
@@ -26,6 +26,10 @@ struct ServerParams {
 
 fn default_api_port() -> u16 {
     21118
+}
+
+fn default_use_https() -> bool {
+    true
 }
 
 /// `rc_auth_login` / `rc_auth_register` 输入。
@@ -70,10 +74,15 @@ pub(crate) fn error_json(err: &AuthClientError) -> String {
 }
 
 fn client(server: &ServerParams) -> Result<AuthHttpClient, FfiError> {
+    if !server.use_https {
+        return Err(FfiError::from_auth(&AuthClientError::Tls(
+            "已强制要求 HTTPS，禁止明文 HTTP 连接".to_string(),
+        )));
+    }
     AuthHttpClient::new(
         server.server_host.clone(),
         server.api_port,
-        server.use_https,
+        true,
         server.ca_cert_pem.clone(),
     )
     .map_err(|e| FfiError::from_auth(&e))

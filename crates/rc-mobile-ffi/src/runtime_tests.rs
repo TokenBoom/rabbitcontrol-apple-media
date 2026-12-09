@@ -218,11 +218,89 @@ fn rc_session_open_without_mtls_fails_closed_with_pki_cert_missing() {
 }
 
 #[test]
+fn runtime_init_and_probe_reject_plaintext_http_fail_closed() {
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+    let _rt_guard = crate::RUNTIME_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp_dir =
+        std::env::temp_dir().join(format!("rc-mobile-ffi-reject-http-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let init_json = CString::new(
+        serde_json::json!({
+            "server_host": "127.0.0.1",
+            "use_https": false,
+            "data_dir": tmp_dir.to_string_lossy(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let init_res = take_json(rc_runtime_init(init_json.as_ptr()));
+    assert!(
+        init_res.get("error").is_some(),
+        "rc_runtime_init with use_https=false must fail closed, got {init_res}"
+    );
+    assert_eq!(
+        init_res["ui_error"]["code"],
+        serde_json::json!(codes::VALIDATION_INVALID_CONFIG)
+    );
+    assert!(
+        !tmp_dir.exists(),
+        "rc_runtime_init must fail closed before mutating filesystem state"
+    );
+
+    // Bind live local TCP listener and verify rc_server_probe with use_https=false makes zero TCP dials.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api_port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let accepted = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let acc_bg = Arc::clone(&accepted);
+    let stop_bg = Arc::clone(&stop);
+    let srv = std::thread::spawn(move || {
+        while !stop_bg.load(AtomicOrdering::Acquire) {
+            if listener.accept().is_ok() {
+                acc_bg.store(true, AtomicOrdering::Release);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let probe_json = CString::new(
+        serde_json::json!({
+            "server_host": "127.0.0.1",
+            "api_port": api_port,
+            "use_https": false,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let probe_res = take_json(crate::auth::rc_server_probe(probe_json.as_ptr()));
+    stop.store(true, AtomicOrdering::Release);
+    let _ = srv.join();
+    assert!(
+        probe_res.get("error").is_some(),
+        "rc_server_probe with use_https=false must fail closed, got {probe_res}"
+    );
+    assert_eq!(
+        probe_res["ui_error"]["code"],
+        serde_json::json!(codes::PKI_TLS_HANDSHAKE_FAILED)
+    );
+    assert!(
+        !accepted.load(AtomicOrdering::Acquire),
+        "rc_server_probe with use_https=false must never dial TCP"
+    );
+}
+
+#[test]
 fn runtime_login_does_not_hold_global_runtime_lock_across_blocking_http() {
     let _rt_guard = crate::RUNTIME_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    // 1) Local TCP server accepts HTTP connection and stalls until released by test
+    // 1) Local TCP server accepts TLS ClientHello and stalls until released by test
+    let ca_pem = crate::test_mtls::ephemeral_mtls_bundle("test").ca_cert_pem;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let api_port = listener.local_addr().unwrap().port();
     let accepted = Arc::new((Mutex::new(false), Condvar::new()));
@@ -259,7 +337,8 @@ fn runtime_login_does_not_hold_global_runtime_lock_across_blocking_http() {
             "external_auth": false,
             "server_host": "127.0.0.1",
             "api_port": api_port,
-            "use_https": false,
+            "use_https": true,
+            "ca_cert_pem": ca_pem,
             "data_dir": tmp_dir.to_string_lossy(),
         })
         .to_string(),
@@ -348,6 +427,8 @@ fn signal_stop_returns_bounded_even_when_worker_is_stalled() {
             enabled: true,
             server_host: "127.0.0.1".to_string(),
             signal_port: 21116,
+            use_https: true,
+            ca_cert_pem: Some(crate::test_mtls::ephemeral_mtls_bundle("test").ca_cert_pem),
             ..ServerConfig::default()
         },
         "stalled-stop".into(),
@@ -415,6 +496,8 @@ fn dropping_concurrent_signal_clone_after_stop_does_not_block_on_stalled_worker(
             enabled: true,
             server_host: "127.0.0.1".to_string(),
             signal_port: 21116,
+            use_https: true,
+            ca_cert_pem: Some(crate::test_mtls::ephemeral_mtls_bundle("test").ca_cert_pem),
             ..ServerConfig::default()
         },
         "stalled-concurrent-drop".into(),

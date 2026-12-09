@@ -1,5 +1,5 @@
 //! 运行时链路联调:init → login → signal_start(设备绑定+证书签发+信令拉起)。
-//! 需要本机 rc-server 运行在 127.0.0.1:21118(plain http)。
+//! 需要本机 rc-server 运行在 127.0.0.1:21118(HTTPS TLS 1.3)。
 use std::ffi::CString;
 
 fn call(
@@ -25,7 +25,7 @@ fn main() {
     let init = call(
         rc_runtime_init,
         &format!(
-            r#"{{"server_host":"127.0.0.1","use_https":false,"data_dir":"{}"}}"#,
+            r#"{{"server_host":"127.0.0.1","use_https":true,"data_dir":"{}"}}"#,
             dir.display()
         ),
     );
@@ -40,7 +40,7 @@ fn main() {
         // 密码改过后试新密码;否则注册
         let reg = call(
             rc_mobile_ffi::auth::rc_auth_register,
-            r#"{"server_host":"127.0.0.1","use_https":false,"email":"devin@example.com","password":"test-pass-123","hostname":"ffi-runtime-test","os":"ios"}"#,
+            r#"{"server_host":"127.0.0.1","use_https":true,"email":"devin@example.com","password":"test-pass-123","hostname":"ffi-runtime-test","os":"ios"}"#,
         );
         println!("register: {}", &reg[..reg.len().min(150)]);
         let login2 = call(
