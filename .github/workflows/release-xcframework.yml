@@ -18,6 +18,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.client_payload.tag || github.event.client_payload.version || inputs.release_tag || github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
 
@@ -147,11 +151,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust iOS targets
-        run: |
-          set -euo pipefail
-          rustup toolchain install stable --profile minimal
-          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+      - name: Set up Rust (iOS targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-apple-ios
 
       - name: Setup private-repo access
         env:
@@ -270,6 +273,11 @@ jobs:
               fh.write(f"core_commit={verified_commit}\n")
           print(f"Verified {len(matched)} Cargo.lock rabbitcontrol-core packages pinned to {core_tag} ({verified_commit})")
           PY
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: apple-media-release
 
       - name: Build & package xcframework
         env:

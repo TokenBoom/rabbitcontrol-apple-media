@@ -1,0 +1,132 @@
+name: Apple Media CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+  workflow_dispatch:
+    inputs:
+      ios_target_check:
+        description: "Run iOS target cargo check and RCMetalRenderer.m syntax check"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  static-checks:
+    name: Static Checks (fmt + scripts + manifest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust (rustfmt)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check build scripts and Cargo manifest hygiene
+        shell: bash
+        run: |
+          set -euo pipefail
+          for s in scripts/*.sh; do
+            bash -n "$s"
+          done
+          if [ -e .cargo/config.toml ]; then
+            echo "::error::.cargo/config.toml must not be committed to rabbitcontrol-apple-media"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          cargo_toml = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          if re.search(r"(?m)^\s*\[patch\.", cargo_toml):
+              sys.exit("Cargo.toml must not contain [patch.*] overrides")
+
+          core_url = "https://github.com/TokenBoom/rabbitcontrol-core.git"
+          core_lines = [line.strip() for line in cargo_toml.splitlines() if core_url in line]
+          if not core_lines:
+              sys.exit("Cargo.toml missing rabbitcontrol-core git dependencies")
+
+          tag_re = re.compile(r'\btag\s*=\s*"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?"')
+          for line in core_lines:
+              if not tag_re.search(line) or re.search(r'\b(branch|rev|path)\s*=', line):
+                  sys.exit(f"rabbitcontrol-core dependency must pin an explicit git tag: {line}")
+
+          print(f"OK: verified {len(core_lines)} rabbitcontrol-core tag-pinned dependencies.")
+          PY
+
+  apple-checks:
+    name: Apple Checks (clippy + nextest + iOS check)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: apple-media-ci
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Run Clippy
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run Rust unit & doc tests
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo nextest run --workspace --locked --retries 1 --no-fail-fast
+          cargo test --doc --workspace --locked
+
+      - name: Check iOS targets and RCMetalRenderer.m
+        if: github.event_name != 'workflow_dispatch' || inputs.ios_target_check
+        env:
+          RUSTFLAGS: "-D warnings"
+          IPHONEOS_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          set -euo pipefail
+          cargo check -p rc-mobile-ffi -p rc-media-apple --locked --target aarch64-apple-ios
+          cargo check -p rc-mobile-ffi -p rc-media-apple --locked --target aarch64-apple-ios-sim
+          xcrun --sdk iphoneos clang \
+            -target "arm64-apple-ios${IPHONEOS_DEPLOYMENT_TARGET}" \
+            -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -fobjc-arc -O2 -fsyntax-only \
+            -Iinclude crates/rc-media-apple/src/RCMetalRenderer.m
