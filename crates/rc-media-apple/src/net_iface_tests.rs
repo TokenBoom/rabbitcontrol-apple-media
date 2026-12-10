@@ -85,6 +85,85 @@ fn enrich_pushed_entries_fills_missing_ips_from_os_interfaces() {
     assert_eq!(enriched[1].ipv4s, vec![Ipv4Addr::new(100, 64, 0, 1)]);
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[test]
+fn darwin_ipv6_flag_classification_skips_unusable_and_prioritizes_stable() {
+    use apple_os::{
+        classify_darwin_ipv6_flags, sort_and_dedup_ranked_v6s, IN6_IFF_CLAT46, IN6_IFF_DEPRECATED,
+        IN6_IFF_DETACHED, IN6_IFF_DUPLICATED, IN6_IFF_OPTIMISTIC, IN6_IFF_TEMPORARY,
+        IN6_IFF_TENTATIVE,
+    };
+
+    for bad in [
+        IN6_IFF_TENTATIVE,
+        IN6_IFF_DUPLICATED,
+        IN6_IFF_DETACHED,
+        IN6_IFF_DEPRECATED,
+        IN6_IFF_CLAT46,
+        IN6_IFF_TEMPORARY | IN6_IFF_DEPRECATED,
+        IN6_IFF_OPTIMISTIC | IN6_IFF_TENTATIVE,
+        IN6_IFF_CLAT46 | IN6_IFF_TEMPORARY,
+    ] {
+        assert_eq!(classify_darwin_ipv6_flags(Some(bad)), None);
+    }
+    assert_eq!(classify_darwin_ipv6_flags(Some(0)), Some(0));
+    assert_eq!(classify_darwin_ipv6_flags(Some(IN6_IFF_TEMPORARY)), Some(1));
+    assert_eq!(
+        classify_darwin_ipv6_flags(Some(IN6_IFF_OPTIMISTIC)),
+        Some(2)
+    );
+    assert_eq!(
+        classify_darwin_ipv6_flags(Some(IN6_IFF_TEMPORARY | IN6_IFF_OPTIMISTIC)),
+        Some(2)
+    );
+    assert_eq!(classify_darwin_ipv6_flags(None), Some(2));
+
+    let temp: Ipv6Addr = "240e:3b0:1234::aaaa".parse().unwrap();
+    let stable_a: Ipv6Addr = "240e:3b0:1234::1".parse().unwrap();
+    let stable_b: Ipv6Addr = "fd12:3456:789a::1".parse().unwrap();
+    let opt: Ipv6Addr = "fd12:3456:789a::9".parse().unwrap();
+    let ordered =
+        sort_and_dedup_ranked_v6s(&[(2, temp), (2, opt), (0, stable_a), (1, temp), (0, stable_b)]);
+    assert_eq!(ordered, vec![stable_a, stable_b, temp, opt]);
+}
+
+#[test]
+fn ula_and_gua_enrich_and_core_normalization_preserve_priority() {
+    let stable_gua: Ipv6Addr = "240e:3b0:1234::1".parse().unwrap();
+    let temp_gua: Ipv6Addr = "240e:3b0:1234::aaaa".parse().unwrap();
+    let stable_ula: Ipv6Addr = "fd12:3456:789a::1".parse().unwrap();
+    let temp_ula: Ipv6Addr = "fd12:3456:789a::bbbb".parse().unwrap();
+    let link_local: Ipv6Addr = "fe80::1".parse().unwrap();
+
+    // 模拟 iOS NWPathMonitor 仅推送接口名/索引/类型提示，地址由 OS getifaddrs 补齐
+    let pushed = vec![RawNetworkInterface {
+        name: "en0".to_string(),
+        index: Some(6),
+        ipv4s: Vec::new(),
+        global_ipv6s: Vec::new(),
+        kind_hint: Some(InterfaceKind::Physical),
+    }];
+    let os_ifaces = vec![RawNetworkInterface {
+        name: "en0".to_string(),
+        index: Some(6),
+        ipv4s: Vec::new(),
+        global_ipv6s: vec![stable_gua, temp_gua, stable_ula, temp_ula, link_local],
+        kind_hint: None,
+    }];
+
+    let enriched = enrich_pushed_with_os_ips(pushed, &os_ifaces);
+    let normalized = rc_client_core::net_iface::normalize_raw_interfaces(enriched);
+    assert_eq!(normalized.len(), 1);
+    assert_eq!(normalized[0].global_ipv6s, vec![stable_gua, temp_gua]);
+    assert_eq!(normalized[0].ula_ipv6s, vec![stable_ula, temp_ula]);
+
+    let snapshot = rc_client_core::net_iface::build_interface_snapshot(normalized, None);
+    let (_v4s, v6s) = rc_client_core::net_iface::rank_candidate_ips(&snapshot, &[], &[]);
+    assert_eq!(v6s, vec![stable_gua, temp_gua]);
+    let ulas = rc_client_core::net_iface::rank_candidate_ula_ipv6s(&snapshot, &[]);
+    assert_eq!(ulas, vec![stable_ula, temp_ula]);
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn apple_os_getifaddrs_discovers_interfaces_without_subprocess() {
@@ -93,7 +172,27 @@ fn apple_os_getifaddrs_discovers_interfaces_without_subprocess() {
         assert!(!iface.name.is_empty());
         assert!(!iface.ipv4s.contains(&Ipv4Addr::LOCALHOST));
         for &v6 in &iface.global_ipv6s {
+            assert!(
+                rc_client_core::nat::is_global_unicast_ipv6(v6)
+                    || rc_client_core::nat::is_ula_ipv6(v6),
+                "apple interface {} returned non-global/non-ULA IPv6 {}",
+                iface.name,
+                v6
+            );
+        }
+    }
+    let normalized = rc_client_core::net_iface::normalize_raw_interfaces(ifaces);
+    for iface in &normalized {
+        assert!(
+            !iface.ipv4s.is_empty()
+                || !iface.global_ipv6s.is_empty()
+                || !iface.ula_ipv6s.is_empty()
+        );
+        for &v6 in &iface.global_ipv6s {
             assert!(rc_client_core::nat::is_global_unicast_ipv6(v6));
+        }
+        for &v6 in &iface.ula_ipv6s {
+            assert!(rc_client_core::nat::is_ula_ipv6(v6));
         }
     }
 }
