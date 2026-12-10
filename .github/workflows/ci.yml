@@ -60,6 +60,12 @@ jobs:
             echo "::error::.cargo/config.toml must not be committed to rabbitcontrol-apple-media"
             exit 1
           fi
+          TRACKED_ARTIFACTS="$(git ls-files build/ '*.xcframework' '*.xcframework/*' '*.a' '*.tar.gz')"
+          if [ -n "${TRACKED_ARTIFACTS}" ]; then
+            echo "::error::Prebuilt artifacts must not be tracked in git:"
+            printf '%s\n' "${TRACKED_ARTIFACTS}" >&2
+            exit 1
+          fi
           python3 - <<'PY'
           import pathlib, re, sys
 
