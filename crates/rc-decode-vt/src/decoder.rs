@@ -300,26 +300,6 @@ impl VtDecoder {
         self.frame_id
     }
 
-    #[cfg(test)]
-    pub(crate) fn invalid_frame_drops(&self) -> u64 {
-        self.warn_limiter.total
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_apply_idr_completion_epoch(&mut self, submit_id: u64) -> bool {
-        if submit_id > self.chain_break_epoch {
-            self.gate.mark_idr_decoded();
-            true
-        } else {
-            false
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_advance_frame_id(&mut self, id: u64) {
-        self.frame_id = id;
-    }
-
     /// 当前活跃会话中是否存在晚于最近断链水位、尚未回调的 IDR。
     fn has_idr_in_flight(&self) -> bool {
         let epoch = self.chain_break_epoch;
@@ -994,3 +974,7 @@ impl VtDecoder {
         Ok(PrepareOutcome::Ready { content_is_idr })
     }
 }
+
+#[cfg(test)]
+#[path = "decoder_test_hooks.rs"]
+mod test_hooks;
