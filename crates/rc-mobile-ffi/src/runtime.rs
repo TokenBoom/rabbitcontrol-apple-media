@@ -138,6 +138,10 @@ struct InitRequest {
     api_port: u16,
     /// 数据目录(存放设备密钥/证书/会话持久化);iOS 传 App 容器内路径。
     data_dir: String,
+    /// 可选调试日志目录(优先级最高;未传时仅在进程尚未通过 `rc_debug_log_set_dir`
+    /// 或 `RC_CONFIG_DIR` 指定目录时，默认回落 `data_dir/logs`)。
+    #[serde(default)]
+    logs_dir: Option<String>,
     /// 服务端 CA PEM(HTTPS/mTLS 校验);可由 `rc_server_probe` 预取。
     #[serde(default)]
     ca_cert_pem: Option<String>,
@@ -300,6 +304,7 @@ pub extern "C" fn rc_runtime_init(json: *const c_char) -> *mut c_char {
                 signal_gen: AtomicU64::new(0),
                 disposed: AtomicBool::new(false),
             });
+            crate::apply_runtime_debug_log_dir(req.logs_dir.as_deref(), &data_dir);
             let prev_rt = {
                 let mut guard = lock_rt();
                 guard.replace(new_rt)

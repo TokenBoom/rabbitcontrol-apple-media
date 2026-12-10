@@ -14,7 +14,10 @@ extern "C" {
 // Optional capabilities advertised by this build to mobile callers.
 #define RC_HAS_RUNTIME_CONNECTION_MODE 1
 #define RC_HAS_DEBUG_LOG_SET_ENABLED 1
+#define RC_HAS_DEBUG_LOG_SET_DIR 1
 void rc_debug_log_set_enabled(bool enabled);
+/// 线程安全设置或清除进程级调试日志目录(传 NULL 或空白串清除覆盖;返回 1=成功,0=非 UTF-8)。
+int32_t rc_debug_log_set_dir(const char *dir);
 
 /// 返回核心库版本字符串。返回值由 Rust 侧分配,用后必须 `rc_string_free` 释放。
 char *rc_core_version(void);

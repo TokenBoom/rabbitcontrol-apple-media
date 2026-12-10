@@ -11,6 +11,7 @@
 use std::ffi::{CStr, CString};
 use std::net::SocketAddr;
 use std::os::raw::c_char;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use rc_client_core::lan_discovery::{ExternalLanPeer, LanDiscoveryConfig, LanDiscoveryHandle};
@@ -33,12 +34,82 @@ pub use runtime::{
 pub use session::rc_session_tool_permissions_json;
 pub use ui_error::rc_ui_error_resolve;
 
+/// 保护进程级调试日志目录显式标记与 `core` 覆盖值的叶子锁（严禁嵌套持有 `RUNTIME` 或 `signal` 锁）。
+static DEBUG_LOG_DIR_EXPLICIT: Mutex<bool> = Mutex::new(false);
+
+pub(crate) fn resolve_runtime_debug_log_dir(
+    logs_dir: Option<&str>,
+    data_dir: &Path,
+    explicit_already_set: bool,
+    has_env_config_dir: bool,
+) -> Option<(PathBuf, bool)> {
+    if let Some(trimmed) = logs_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some((PathBuf::from(trimmed), true));
+    }
+    if explicit_already_set || has_env_config_dir || data_dir.as_os_str().is_empty() {
+        return None;
+    }
+    Some((data_dir.join("logs"), false))
+}
+
+pub(crate) fn set_explicit_debug_log_dir(dir: Option<PathBuf>) {
+    let mut explicit = DEBUG_LOG_DIR_EXPLICIT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let is_set = dir.is_some();
+    rc_client_core::debug_log::set_debug_log_dir_override(dir);
+    *explicit = is_set;
+}
+
+pub(crate) fn apply_runtime_debug_log_dir(logs_dir: Option<&str>, data_dir: &Path) {
+    let has_env_config_dir = std::env::var_os(rc_client_core::config_paths::ENV_CONFIG_DIR)
+        .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    let mut explicit = DEBUG_LOG_DIR_EXPLICIT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some((dir, next_explicit)) =
+        resolve_runtime_debug_log_dir(logs_dir, data_dir, *explicit, has_env_config_dir)
+    {
+        rc_client_core::debug_log::set_debug_log_dir_override(Some(dir));
+        *explicit = next_explicit;
+    }
+}
+
 /// Toggle native session logging for the current process.
 #[no_mangle]
 pub extern "C" fn rc_debug_log_set_enabled(enabled: bool) {
     catch_unwind_void(|| {
         rc_client_core::debug_log::set_debug_log_enabled(enabled);
     });
+}
+
+/// 线程安全地覆盖进程级调试日志目录（可早于 `rc_debug_log_set_enabled` 与 `rc_runtime_init` 调用）。
+///
+/// - 传入 `NULL` 或空白字符串：清除进程级目录覆盖，回落默认 `config_paths::logs_dir()`，返回 `1`；
+/// - 传入合法非空 UTF-8 路径：覆盖调试日志目录并标记为宿主显式配置，返回 `1`；
+/// - 传入非法 UTF-8：不修改现有状态，返回 `0`。
+///
+/// # Safety
+/// `dir` 必须为空指针或指向有效 NUL 结尾 C 字符串。
+#[no_mangle]
+pub unsafe extern "C" fn rc_debug_log_set_dir(dir: *const c_char) -> i32 {
+    catch_unwind_i32(|| {
+        if dir.is_null() {
+            set_explicit_debug_log_dir(None);
+            return 1;
+        }
+        // SAFETY: 调用方保证 `dir` 非空时指向有效 NUL 结尾 C 字符串。
+        let Ok(raw) = unsafe { CStr::from_ptr(dir) }.to_str() else {
+            return 0;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            set_explicit_debug_log_dir(None);
+        } else {
+            set_explicit_debug_log_dir(Some(PathBuf::from(trimmed)));
+        }
+        1
+    })
 }
 
 /// 返回核心库版本字符串(调用方负责用 `rc_string_free` 释放)。

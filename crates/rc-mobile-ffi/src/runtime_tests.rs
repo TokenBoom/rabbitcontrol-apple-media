@@ -538,3 +538,166 @@ fn dropping_concurrent_signal_clone_after_stop_does_not_block_on_stalled_worker(
     cv.notify_all();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+struct DebugLogDirResetGuard;
+
+impl Drop for DebugLogDirResetGuard {
+    fn drop(&mut self) {
+        // SAFETY: 空指针恒安全清除进程级调试日志目录覆盖。
+        let _ = unsafe { crate::rc_debug_log_set_dir(std::ptr::null()) };
+    }
+}
+
+#[test]
+fn resolve_runtime_debug_log_dir_respects_precedence_and_legacy_env_compat() {
+    let data_dir = PathBuf::from("/sandbox/runtime");
+    assert_eq!(
+        crate::resolve_runtime_debug_log_dir(
+            Some("  /sandbox/rc-core/logs  "),
+            &data_dir,
+            true,
+            true
+        ),
+        Some((PathBuf::from("/sandbox/rc-core/logs"), true)),
+        "explicit logs_dir must always win and mark explicit=true"
+    );
+    assert_eq!(
+        crate::resolve_runtime_debug_log_dir(None, &data_dir, true, false),
+        None,
+        "must not overwrite an earlier explicit rc_debug_log_set_dir/logs_dir"
+    );
+    assert_eq!(
+        crate::resolve_runtime_debug_log_dir(None, &data_dir, false, true),
+        None,
+        "must preserve legacy RC_CONFIG_DIR behavior when caller omits logs_dir"
+    );
+    assert_eq!(
+        crate::resolve_runtime_debug_log_dir(Some("   "), &data_dir, false, false),
+        Some((data_dir.join("logs"), false)),
+        "blank logs_dir falls back to data_dir/logs when neither explicit nor RC_CONFIG_DIR is set"
+    );
+    assert_eq!(
+        crate::resolve_runtime_debug_log_dir(None, &PathBuf::new(), false, false),
+        None,
+        "empty data_dir must not set a bogus relative logs override"
+    );
+}
+
+#[test]
+fn runtime_init_and_rc_debug_log_set_dir_manage_debug_log_dir_override() {
+    let _lock = crate::RUNTIME_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _reset = DebugLogDirResetGuard;
+    // SAFETY: 空指针清除前置覆盖。
+    assert_eq!(unsafe { crate::rc_debug_log_set_dir(std::ptr::null()) }, 1);
+
+    let base = std::env::temp_dir().join(format!(
+        "rc-mobile-ffi-debug-log-dir-{}",
+        std::process::id()
+    ));
+    let dir1 = base.join("rt1");
+    let dir2 = base.join("rt2");
+    let explicit_logs = base.join("explicit-logs");
+    let c_api_logs = base.join("c-api-logs");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&dir1).unwrap();
+    std::fs::create_dir_all(&dir2).unwrap();
+
+    let init_dir1 = CString::new(
+        serde_json::json!({
+            "server_host": "127.0.0.1",
+            "data_dir": dir1.to_string_lossy(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let r1 = take_json(rc_runtime_init(init_dir1.as_ptr()));
+    assert!(r1["device_pubkey_hex"].is_string());
+
+    let has_env_config_dir = std::env::var_os(rc_client_core::config_paths::ENV_CONFIG_DIR)
+        .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    if !has_env_config_dir {
+        assert_eq!(
+            rc_client_core::debug_log::debug_log_dir(),
+            dir1.join("logs")
+        );
+
+        let init_dir2 = CString::new(
+            serde_json::json!({
+                "server_host": "127.0.0.1",
+                "data_dir": dir2.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let r2 = take_json(rc_runtime_init(init_dir2.as_ptr()));
+        assert!(r2["device_pubkey_hex"].is_string());
+        assert_eq!(
+            rc_client_core::debug_log::debug_log_dir(),
+            dir2.join("logs")
+        );
+    }
+
+    // 校验失败（use_https=false）不得污染当前日志目录
+    let before_failed = rc_client_core::debug_log::debug_log_dir();
+    let bad_init = CString::new(
+        serde_json::json!({
+            "server_host": "127.0.0.1",
+            "use_https": false,
+            "data_dir": dir1.to_string_lossy(),
+            "logs_dir": base.join("should-not-apply").to_string_lossy(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bad_res = take_json(rc_runtime_init(bad_init.as_ptr()));
+    assert!(bad_res["error"].is_string());
+    assert_eq!(rc_client_core::debug_log::debug_log_dir(), before_failed);
+
+    // 显式 logs_dir 优先生效，且后续不带 logs_dir 的重建不得将其冲掉
+    let init_explicit = CString::new(
+        serde_json::json!({
+            "server_host": "127.0.0.1",
+            "data_dir": dir1.to_string_lossy(),
+            "logs_dir": explicit_logs.to_string_lossy(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let r_exp = take_json(rc_runtime_init(init_explicit.as_ptr()));
+    assert!(r_exp["device_pubkey_hex"].is_string());
+    assert_eq!(rc_client_core::debug_log::debug_log_dir(), explicit_logs);
+
+    let r_rebuild = take_json(rc_runtime_init(init_dir1.as_ptr()));
+    assert!(r_rebuild["device_pubkey_hex"].is_string());
+    assert_eq!(rc_client_core::debug_log::debug_log_dir(), explicit_logs);
+
+    // 独立 C ABI：设置、非法 UTF-8 拒收、再 init 不覆盖、空白串/NULL 清除
+    let c_logs = CString::new(c_api_logs.to_string_lossy().as_ref()).unwrap();
+    // SAFETY: `c_logs` 为有效 NUL 结尾 UTF-8 C 字符串。
+    assert_eq!(unsafe { crate::rc_debug_log_set_dir(c_logs.as_ptr()) }, 1);
+    assert_eq!(rc_client_core::debug_log::debug_log_dir(), c_api_logs);
+
+    let invalid_utf8: [u8; 3] = [0xff, 0xfe, 0x00];
+    // SAFETY: `invalid_utf8` 以 NUL 结尾，用于验证非 UTF-8 拒收且不修改现有目录。
+    assert_eq!(
+        unsafe { crate::rc_debug_log_set_dir(invalid_utf8.as_ptr().cast()) },
+        0
+    );
+    assert_eq!(rc_client_core::debug_log::debug_log_dir(), c_api_logs);
+
+    let r_after_c = take_json(rc_runtime_init(init_dir1.as_ptr()));
+    assert!(r_after_c["device_pubkey_hex"].is_string());
+    assert_eq!(rc_client_core::debug_log::debug_log_dir(), c_api_logs);
+
+    let blank = CString::new("   ").unwrap();
+    // SAFETY: `blank` 为有效 NUL 结尾空白字符串，应清除覆盖。
+    assert_eq!(unsafe { crate::rc_debug_log_set_dir(blank.as_ptr()) }, 1);
+    assert_eq!(
+        rc_client_core::debug_log::debug_log_dir(),
+        rc_client_core::config_paths::logs_dir()
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
