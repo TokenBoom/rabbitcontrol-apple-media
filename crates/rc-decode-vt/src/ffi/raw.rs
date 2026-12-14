@@ -12,6 +12,10 @@ use objc2_core_video::CVPixelBuffer;
 /// `OSStatus`（CFBase.h：`typedef int32_t OSStatus`）。
 pub(crate) type OSStatus = i32;
 
+/// `kCMVideoCodecType_H264 = 'avc1'`（CoreMedia/CMFormatDescription.h）。
+pub(super) const K_CM_VIDEO_CODEC_TYPE_H264: u32 = u32::from_be_bytes(*b"avc1");
+/// `kCMVideoCodecType_HEVC = 'hvc1'`（CoreMedia/CMFormatDescription.h）。
+pub(super) const K_CM_VIDEO_CODEC_TYPE_HEVC: u32 = u32::from_be_bytes(*b"hvc1");
 /// `kCMVideoCodecType_AV1 = 'av01'`（CoreMedia/CMFormatDescription.h）。
 pub(super) const K_CM_VIDEO_CODEC_TYPE_AV1: u32 = u32::from_be_bytes(*b"av01");
 

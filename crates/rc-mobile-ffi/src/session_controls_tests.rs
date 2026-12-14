@@ -114,6 +114,22 @@ fn mobile_command_deserializes_core_and_control_variants() {
         serde_json::from_str::<MobileCommand>(r#"{"type":"set_codec","codec":"av1"}"#).unwrap(),
         MobileCommand::Core(SessionCommand::SetCodec { .. })
     ));
+    assert!(matches!(
+        serde_json::from_str::<MobileCommand>(
+            r#"{"type":"set_codec_choice","mode":"manual","codec":"hevc"}"#
+        )
+        .unwrap(),
+        MobileCommand::Core(SessionCommand::SetCodecChoice { .. })
+    ));
+    assert!(matches!(
+        serde_json::from_str::<MobileCommand>(r#"{"type":"set_codec_choice","mode":"auto"}"#)
+            .unwrap(),
+        MobileCommand::Core(SessionCommand::SetCodecChoice { codec: None, .. })
+    ));
+    assert!(matches!(
+        serde_json::from_str::<MobileCommand>(r#"{"type":"trigger_codec_reprobe"}"#).unwrap(),
+        MobileCommand::Core(SessionCommand::TriggerCodecReprobe)
+    ));
 }
 
 #[test]

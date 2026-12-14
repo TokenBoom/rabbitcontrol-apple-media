@@ -112,20 +112,29 @@ impl RefChainGate {
     }
 }
 
+/// 动态探测当前 Apple 设备是否支持指定编解码器的硬件解码（`VTIsHardwareDecodeSupported`）。
+///
+/// - 覆盖 H.264（`'avc1'`）、HEVC（`'hvc1'`）与 AV1（`'av01'`）；
+/// - 非 macOS/iOS 平台恒返回 `false`。
+pub fn supports_hardware_decode(codec: Codec) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        ffi::is_hardware_decode_supported(codec)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        let _ = codec;
+        false
+    }
+}
+
 /// 动态探测当前 Apple 设备是否支持 AV1 硬件解码（`VTIsHardwareDecodeSupported('av01')`）。
 ///
 /// - Apple Silicon M1/M2 及旧款设备返回 `false`；
 /// - Apple Silicon M3/M4、iPhone 15 Pro (A17 Pro) 及更新支持 AV1 硬解的设备返回 `true`；
 /// - 非 macOS/iOS 平台恒返回 `false`。
 pub fn supports_hardware_av1_decode() -> bool {
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    {
-        ffi::is_hardware_av1_decode_supported()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    {
-        false
-    }
+    supports_hardware_decode(Codec::Av1)
 }
 
 /// 解码器配置。

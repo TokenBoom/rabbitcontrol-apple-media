@@ -18,7 +18,9 @@ use rc_capture::FrameTexture;
 use rc_decode::DecodedFrame;
 use rc_encode::{BitstreamFormat, Codec};
 use rc_pipeline::{
-    ChromaSubsampling, CodecCapability, LatencyTier, PipelineConfig, PlatformMediaProvider,
+    ChromaSubsampling, CodecAccelerationEvidence, CodecAttemptPolicy, CodecCapability,
+    CodecDirection, CodecEvidence, CodecEvidenceSnapshot, CodecRestrictionReason, CreatedDecoder,
+    CreatedEncoder, LatencyTier, PipelineConfig, PlatformMediaProvider,
 };
 use rc_render::Renderer;
 use rc_types::{Error, Result, Timestamp};
@@ -282,11 +284,52 @@ impl AppleMediaProvider {
         }
         !cfg!(target_abi = "sim") && rc_decode_vt::supports_hardware_av1_decode()
     }
+
+    fn supports_hevc_hardware_decode(&self) -> bool {
+        if std::env::var_os("RC_DISABLE_HEVC").is_some() {
+            return false;
+        }
+        !cfg!(target_abi = "sim") && rc_decode_vt::supports_hardware_decode(Codec::Hevc)
+    }
+
+    fn supports_h264_hardware_decode(&self) -> bool {
+        !cfg!(target_abi = "sim") && rc_decode_vt::supports_hardware_decode(Codec::H264)
+    }
+
+    fn decode_acceleration(&self, codec: Codec) -> Result<CodecAccelerationEvidence> {
+        match codec {
+            Codec::Av1 => {
+                if !self.supports_av1_decode() {
+                    return Err(Error::Decoder(
+                        "Apple VideoToolbox 不支持本机 AV1 硬件解码".to_string(),
+                    ));
+                }
+                Ok(CodecAccelerationEvidence::VerifiedHardware)
+            }
+            Codec::Hevc => {
+                if !self.supports_hevc() {
+                    return Err(Error::Decoder(
+                        "Apple VideoToolbox 当前未启用或不支持本机 HEVC 硬件解码".to_string(),
+                    ));
+                }
+                Ok(if self.supports_hevc_hardware_decode() {
+                    CodecAccelerationEvidence::DeclaredHardware
+                } else {
+                    CodecAccelerationEvidence::Software
+                })
+            }
+            Codec::H264 => Ok(if self.supports_h264_hardware_decode() {
+                CodecAccelerationEvidence::DeclaredHardware
+            } else {
+                CodecAccelerationEvidence::Software
+            }),
+        }
+    }
 }
 
 impl PlatformMediaProvider for AppleMediaProvider {
     fn supports_hevc(&self) -> bool {
-        // iOS 模拟器的 VideoToolbox 无 HEVC 硬解,默认回退 H.264;真机正常走 HEVC。
+        // iOS 模拟器的 VideoToolbox 无 HEVC 硬解,默认回退 H.264;真机通过 VTIsHardwareDecodeSupported 动态核验。
         // `RC_FORCE_HEVC=1` / `RC_DISABLE_HEVC=1` 可双向覆盖,便于调试对照。
         if std::env::var_os("RC_FORCE_HEVC").is_some() {
             return true;
@@ -294,7 +337,15 @@ impl PlatformMediaProvider for AppleMediaProvider {
         if std::env::var_os("RC_DISABLE_HEVC").is_some() {
             return false;
         }
-        !cfg!(target_abi = "sim")
+        !cfg!(target_abi = "sim") && rc_decode_vt::supports_hardware_decode(Codec::Hevc)
+    }
+
+    fn supports_hevc_encode(&self) -> bool {
+        false
+    }
+
+    fn supports_hevc_decode(&self) -> bool {
+        self.supports_hevc()
     }
 
     fn encode_capabilities(&self) -> Vec<CodecCapability> {
@@ -320,7 +371,7 @@ impl PlatformMediaProvider for AppleMediaProvider {
         if self.supports_hevc() {
             caps.push(CodecCapability {
                 codec: Codec::Hevc,
-                hardware: true,
+                hardware: self.supports_hevc_hardware_decode(),
                 max_width: 5120,
                 max_height: 2880,
                 max_pixel_rate: 600_000_000,
@@ -331,7 +382,7 @@ impl PlatformMediaProvider for AppleMediaProvider {
         }
         caps.push(CodecCapability {
             codec: Codec::H264,
-            hardware: true,
+            hardware: self.supports_h264_hardware_decode(),
             max_width: 4096,
             max_height: 2304,
             max_pixel_rate: 280_000_000,
@@ -342,14 +393,109 @@ impl PlatformMediaProvider for AppleMediaProvider {
         caps
     }
 
+    fn codec_evidence_snapshot(&self) -> CodecEvidenceSnapshot {
+        const SNAPSHOT_REV: u64 = 1;
+        let encode = CodecEvidenceSnapshot::ALL_CODECS
+            .into_iter()
+            .map(|codec| {
+                CodecEvidence::unsupported(
+                    CodecDirection::Encode,
+                    codec,
+                    CodecRestrictionReason::NoImplementation,
+                    SNAPSHOT_REV,
+                )
+            })
+            .collect();
+
+        let av1_decode = if self.supports_av1_decode() {
+            CodecEvidence::supported(
+                CodecDirection::Decode,
+                Codec::Av1,
+                CodecAccelerationEvidence::VerifiedHardware,
+                SNAPSHOT_REV,
+            )
+        } else {
+            let reason = if std::env::var_os("RC_DISABLE_AV1").is_some() {
+                CodecRestrictionReason::HardwareDisabled
+            } else {
+                CodecRestrictionReason::NoImplementation
+            };
+            CodecEvidence::unsupported(CodecDirection::Decode, Codec::Av1, reason, SNAPSHOT_REV)
+        };
+
+        let hevc_decode = if self.supports_hevc() {
+            let accel = if self.supports_hevc_hardware_decode() {
+                CodecAccelerationEvidence::DeclaredHardware
+            } else {
+                CodecAccelerationEvidence::Software
+            };
+            CodecEvidence::supported(CodecDirection::Decode, Codec::Hevc, accel, SNAPSHOT_REV)
+        } else {
+            let reason = if std::env::var_os("RC_DISABLE_HEVC").is_some() {
+                CodecRestrictionReason::HardwareDisabled
+            } else {
+                CodecRestrictionReason::NoImplementation
+            };
+            CodecEvidence::unsupported(CodecDirection::Decode, Codec::Hevc, reason, SNAPSHOT_REV)
+        };
+
+        let h264_accel = if self.supports_h264_hardware_decode() {
+            CodecAccelerationEvidence::DeclaredHardware
+        } else {
+            CodecAccelerationEvidence::Software
+        };
+        let h264_decode = CodecEvidence::supported(
+            CodecDirection::Decode,
+            Codec::H264,
+            h264_accel,
+            SNAPSHOT_REV,
+        );
+
+        CodecEvidenceSnapshot {
+            encode,
+            decode: vec![av1_decode, hevc_decode, h264_decode],
+            revision: SNAPSHOT_REV,
+        }
+    }
+
+    fn codec_evidence_snapshot_with_caps(
+        &self,
+        _encode_caps: &[CodecCapability],
+        _decode_caps: &[CodecCapability],
+    ) -> CodecEvidenceSnapshot {
+        self.codec_evidence_snapshot()
+    }
+
+    fn create_encoder_for_attempt(
+        &self,
+        cfg: &PipelineConfig,
+        _policy: &CodecAttemptPolicy,
+    ) -> Result<CreatedEncoder> {
+        Err(Error::Encoder(format!(
+            "Apple 移动端媒体库为纯主控端，不支持 {} 编码",
+            cfg.codec.as_str()
+        )))
+    }
+
     fn create_decoder(
         &self,
         cfg: &PipelineConfig,
     ) -> Result<(Box<dyn rc_decode::Decoder>, &'static str)> {
-        if cfg.codec == Codec::Av1 && !self.supports_av1_decode() {
-            return Err(Error::Decoder(
-                "Apple VideoToolbox 不支持本机 AV1 硬件解码".to_string(),
-            ));
+        let created = self.create_decoder_for_attempt(cfg, &CodecAttemptPolicy::auto(false))?;
+        Ok((created.decoder, created.label))
+    }
+
+    fn create_decoder_for_attempt(
+        &self,
+        cfg: &PipelineConfig,
+        policy: &CodecAttemptPolicy,
+    ) -> Result<CreatedDecoder> {
+        let acceleration = self.decode_acceleration(cfg.codec)?;
+        if policy.require_hardware && !acceleration.is_hardware() {
+            return Err(Error::Decoder(format!(
+                "当前尝试策略要求 {} 硬件解码，但本机 Apple VideoToolbox 无对应硬件解码支持",
+                cfg.codec.as_str()
+            )));
         }
         let bitstream_format = match cfg.codec {
             Codec::Av1 => BitstreamFormat::Obu,
@@ -365,9 +511,13 @@ impl PlatformMediaProvider for AppleMediaProvider {
         })
         .map_err(|e| match e {
             Error::Decoder(msg) => Error::Decoder(msg),
-            other => Error::InvalidConfig(format!("vt decoder init: {other}")),
+            other => Error::Decoder(format!("vt decoder init: {other}")),
         })?;
-        Ok((Box::new(decoder), "videotoolbox"))
+        Ok(CreatedDecoder {
+            decoder: Box::new(decoder),
+            label: "videotoolbox",
+            acceleration,
+        })
     }
 }
 

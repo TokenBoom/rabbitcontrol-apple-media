@@ -169,3 +169,63 @@ fn apple_media_hooks_resolve_system_proxy_returns_valid_or_none() {
         assert!(cfg.validate().is_ok());
     }
 }
+
+#[test]
+fn codec_evidence_snapshot_and_attempt_factory_are_honest() {
+    let provider = AppleMediaProvider;
+    let snap = provider.codec_evidence_snapshot();
+    assert_eq!(snap.encode.len(), 3);
+    assert_eq!(snap.decode.len(), 3);
+
+    for codec in CodecEvidenceSnapshot::ALL_CODECS {
+        let enc = snap.encode_for(codec).expect("encode evidence present");
+        assert_eq!(enc.support, rc_pipeline::CodecSupportState::Unsupported);
+        assert!(!enc.has_candidate);
+        assert_eq!(enc.reason, CodecRestrictionReason::NoImplementation);
+
+        let enc_err = provider.create_encoder_for_attempt(
+            &PipelineConfig {
+                codec,
+                ..PipelineConfig::default()
+            },
+            &CodecAttemptPolicy::manual(true, 1),
+        );
+        assert!(matches!(enc_err, Err(Error::Encoder(_))));
+    }
+
+    let h264_ev = snap.decode_for(Codec::H264).expect("h264 decode evidence");
+    assert_eq!(h264_ev.support, rc_pipeline::CodecSupportState::Supported);
+    assert!(h264_ev.has_candidate);
+    let expected_h264_accel = if provider.supports_h264_hardware_decode() {
+        CodecAccelerationEvidence::DeclaredHardware
+    } else {
+        CodecAccelerationEvidence::Software
+    };
+    assert_eq!(h264_ev.acceleration, expected_h264_accel);
+    assert!(!provider.supports_hevc_encode());
+    assert_eq!(provider.supports_hevc_decode(), provider.supports_hevc());
+
+    let created = provider
+        .create_decoder_for_attempt(
+            &PipelineConfig {
+                codec: Codec::H264,
+                ..PipelineConfig::default()
+            },
+            &CodecAttemptPolicy::manual(false, 2),
+        )
+        .expect("h264 decoder attempt should succeed");
+    assert_eq!(created.label, "videotoolbox");
+    assert_eq!(created.acceleration, expected_h264_accel);
+
+    let av1_ev = snap.decode_for(Codec::Av1).expect("av1 decode evidence");
+    if provider.supports_av1_decode() {
+        assert_eq!(av1_ev.support, rc_pipeline::CodecSupportState::Supported);
+        assert_eq!(
+            av1_ev.acceleration,
+            CodecAccelerationEvidence::VerifiedHardware
+        );
+    } else {
+        assert_eq!(av1_ev.support, rc_pipeline::CodecSupportState::Unsupported);
+        assert!(!av1_ev.has_candidate);
+    }
+}

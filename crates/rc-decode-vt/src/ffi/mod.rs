@@ -60,22 +60,33 @@ use crate::mailbox::FrameMailbox;
 
 use raw::{
     promote_thread_qos_once, VtDecompressionOutputCallbackRecord, CMTIME_INVALID,
-    K_CM_VIDEO_CODEC_TYPE_AV1, K_VT_COULD_NOT_FIND_VIDEO_DECODER_ERR,
-    K_VT_DECODE_FRAME_ENABLE_ASYNC, K_VT_DECODE_INFO_ASYNCHRONOUS, K_VT_INVALID_SESSION_ERR,
-    K_VT_PROPERTY_NOT_SUPPORTED_ERR, K_VT_VIDEO_DECODER_MALFUNCTION_ERR,
+    K_CM_VIDEO_CODEC_TYPE_AV1, K_CM_VIDEO_CODEC_TYPE_H264, K_CM_VIDEO_CODEC_TYPE_HEVC,
+    K_VT_COULD_NOT_FIND_VIDEO_DECODER_ERR, K_VT_DECODE_FRAME_ENABLE_ASYNC,
+    K_VT_DECODE_INFO_ASYNCHRONOUS, K_VT_INVALID_SESSION_ERR, K_VT_PROPERTY_NOT_SUPPORTED_ERR,
+    K_VT_VIDEO_DECODER_MALFUNCTION_ERR,
 };
 pub(crate) use raw::{
     OSStatus, K_VT_DECODE_INFO_FRAME_DROPPED, MAX_PIPELINED_IN_FLIGHT, PIPELINED_DECODE_WATCHDOG,
 };
 
+/// 动态探测当前 Apple 设备是否支持指定编解码器的硬件解码（`VTIsHardwareDecodeSupported`）。
+pub(crate) fn is_hardware_decode_supported(codec: rc_encode::Codec) -> bool {
+    let fourcc = match codec {
+        rc_encode::Codec::H264 => K_CM_VIDEO_CODEC_TYPE_H264,
+        rc_encode::Codec::Hevc => K_CM_VIDEO_CODEC_TYPE_HEVC,
+        rc_encode::Codec::Av1 => K_CM_VIDEO_CODEC_TYPE_AV1,
+    };
+    // SAFETY: VTIsHardwareDecodeSupported 是 Apple VideoToolbox 线程安全只读查询 API
+    // （VTDecompressionSession.h，API_AVAILABLE(macos(10.13), ios(11.0))），仅接受值类型
+    // CMVideoCodecType，不解引用任何指针，不转移内存所有权。
+    unsafe { raw::VTIsHardwareDecodeSupported(fourcc) != 0 }
+}
+
 /// 动态探测当前 Apple 设备是否支持 AV1 硬件解码（`VTIsHardwareDecodeSupported('av01')`）。
 ///
 /// Apple Silicon M1/M2 返回 `false`，M3/M4/A17 Pro 及更新硬件返回 `true`。
 pub(crate) fn is_hardware_av1_decode_supported() -> bool {
-    // SAFETY: VTIsHardwareDecodeSupported 是 Apple VideoToolbox 线程安全只读查询 API
-    // （VTDecompressionSession.h，API_AVAILABLE(macos(10.13), ios(11.0))），仅接受值类型
-    // CMVideoCodecType ('av01')，不解引用任何指针，不转移内存所有权。
-    unsafe { raw::VTIsHardwareDecodeSupported(K_CM_VIDEO_CODEC_TYPE_AV1) != 0 }
+    is_hardware_decode_supported(rc_encode::Codec::Av1)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

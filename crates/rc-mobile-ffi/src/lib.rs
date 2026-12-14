@@ -31,7 +31,7 @@ use crate::ffi_guard::{catch_unwind_i32, catch_unwind_json, catch_unwind_void};
 pub use runtime::{
     rc_proxy_set_config_json, rc_signal_request_wol, rc_signal_wol_capable_snapshot_json,
 };
-pub use session::rc_session_tool_permissions_json;
+pub use session::{rc_session_codec_choice_snapshot_json, rc_session_tool_permissions_json};
 pub use ui_error::rc_ui_error_resolve;
 
 /// 保护进程级调试日志目录显式标记与 `core` 覆盖值的叶子锁（严禁嵌套持有 `RUNTIME` 或 `signal` 锁）。

@@ -15,6 +15,7 @@ extern "C" {
 #define RC_HAS_RUNTIME_CONNECTION_MODE 1
 #define RC_HAS_DEBUG_LOG_SET_ENABLED 1
 #define RC_HAS_DEBUG_LOG_SET_DIR 1
+#define RC_HAS_CODEC_CHOICE_V1 1
 void rc_debug_log_set_enabled(bool enabled);
 /// 线程安全设置或清除进程级调试日志目录(传 NULL 或空白串清除覆盖;返回 1=成功,0=非 UTF-8)。
 int32_t rc_debug_log_set_dir(const char *dir);
@@ -127,8 +128,14 @@ char *rc_session_poll(const char *json);
 /// 返回值由 Rust 侧分配，用后必须 `rc_string_free` 释放。
 char *rc_session_tool_permissions_json(uint64_t session_id);
 
-/// 低频指令:{"session_id": N, "command": {"type":"disconnect"|"set_bitrate"|"stage_rect"|"set_clipboard_enabled"|"set_audio_muted"|"set_stream_params"|"set_codec"|"lock_remote_screen", ...}}
-/// 其中 `set_codec` 支持 `"codec": "h264"|"hevc"|"av1"`。
+/// 查询指定远控会话最新的 `codec_choice_v1` 编解码能力与切换确认快照 JSON:
+/// {"snapshot": CodecChoiceSnapshot | null}。
+/// 会话不存在时返回带 `ui_error` (`session.not_found`) 的统一错误信封。
+/// 返回值由 Rust 侧分配，用后必须 `rc_string_free` 释放。
+char *rc_session_codec_choice_snapshot_json(uint64_t session_id);
+
+/// 低频指令:{"session_id": N, "command": {"type":"disconnect"|"set_bitrate"|"stage_rect"|"set_clipboard_enabled"|"set_audio_muted"|"set_stream_params"|"set_codec"|"set_codec_choice"|"trigger_codec_reprobe"|"lock_remote_screen", ...}}
+/// 其中 `set_codec` 支持 `"codec": "h264"|"hevc"|"av1"`；`set_codec_choice` 支持 `"mode": "auto"|"manual"` 与可选 `"codec"`。
 char *rc_session_command(const char *json);
 
 /// 输入事件:{"session_id": N, "kind":"mouse_move|mouse_button|mouse_wheel|key", ...}

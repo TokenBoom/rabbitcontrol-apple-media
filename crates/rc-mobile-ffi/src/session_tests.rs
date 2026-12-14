@@ -119,3 +119,40 @@ fn rc_session_close_is_bounded_and_idempotent() {
     let close_again = take_json(rc_session_close(close_req.as_ptr()));
     assert_eq!(close_again["ok"], serde_json::json!(true));
 }
+
+#[test]
+fn codec_choice_snapshot_and_commands_roundtrip_over_ffi() {
+    let missing = take_json(rc_session_codec_choice_snapshot_json(u64::MAX));
+    assert_eq!(missing["ui_error"]["code"], "session.not_found");
+
+    let cfg = UiSessionConfig {
+        connect_addr: "192.0.2.1:9901".parse().unwrap(),
+        mtls_config: Some(crate::test_mtls::ephemeral_mtls_bundle("100200300")),
+        ..UiSessionConfig::default()
+    };
+    let handle = SessionHandle::try_spawn(cfg).expect("spawn test session");
+    let sid = register_session(handle, false, false);
+
+    let snap_val = take_json(rc_session_codec_choice_snapshot_json(sid));
+    assert!(
+        snap_val.get("snapshot").is_some(),
+        "must return top-level snapshot envelope, got {snap_val}"
+    );
+
+    let set_cmd = CString::new(format!(
+        r#"{{"session_id":{sid},"command":{{"type":"set_codec_choice","mode":"manual","codec":"hevc"}}}}"#
+    ))
+    .unwrap();
+    let set_resp = take_json(rc_session_command(set_cmd.as_ptr()));
+    assert_eq!(set_resp["ok"], serde_json::json!(true));
+
+    let reprobe_cmd = CString::new(format!(
+        r#"{{"session_id":{sid},"command":{{"type":"trigger_codec_reprobe"}}}}"#
+    ))
+    .unwrap();
+    let reprobe_resp = take_json(rc_session_command(reprobe_cmd.as_ptr()));
+    assert_eq!(reprobe_resp["ok"], serde_json::json!(true));
+
+    let close_req = CString::new(format!(r#"{{"session_id":{sid}}}"#)).unwrap();
+    let _ = take_json(rc_session_close(close_req.as_ptr()));
+}

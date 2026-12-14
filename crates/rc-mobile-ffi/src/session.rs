@@ -319,6 +319,21 @@ pub extern "C" fn rc_session_tool_permissions_json(session_id: u64) -> *mut c_ch
     })
 }
 
+/// 查询指定远控会话最新的 `codec_choice_v1` 编解码能力与切换状态快照 JSON:
+/// `{"snapshot": CodecChoiceSnapshot | null}`。
+///
+/// 仅在 `SESSIONS` 锁内克隆当前快照，释放锁后再执行 JSON 序列化；会话不存在返回统一错误信封。
+#[no_mangle]
+pub extern "C" fn rc_session_codec_choice_snapshot_json(session_id: u64) -> *mut c_char {
+    catch_unwind_json(|| {
+        let Some(snapshot) = with_session(session_id, SessionHandle::codec_choice_snapshot) else {
+            return FfiError::session_not_found().into_c_string();
+        };
+        let payload = serde_json::json!({ "snapshot": snapshot });
+        to_c_string(payload.to_string())
+    })
+}
+
 /// 发送低频控制指令。输入 `{"session_id": N, "command": {...}}`。
 #[no_mangle]
 pub extern "C" fn rc_session_command(json: *const c_char) -> *mut c_char {
