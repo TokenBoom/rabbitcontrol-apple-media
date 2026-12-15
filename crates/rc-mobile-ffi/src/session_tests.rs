@@ -99,6 +99,37 @@ fn open_request_respects_optional_decode_clipboard_audio_flags() {
 }
 
 #[test]
+fn open_request_still_refinement_follows_30m_threshold_and_explicit_override() {
+    let addr: SocketAddr = "192.168.1.10:9901".parse().unwrap();
+    for (bps, expected) in [
+        (29_999_999u32, true),
+        (30_000_000u32, false),
+        (36_000_000u32, false),
+    ] {
+        let req: OpenRequest = serde_json::from_str(&format!(
+            r#"{{"connect_addr":"192.168.1.10:9901","bitrate_bps":{bps}}}"#
+        ))
+        .unwrap();
+        let cfg = req.into_ui_config(addr);
+        assert_eq!(
+            cfg.still_refinement_enabled, expected,
+            "bitrate_bps={bps} default mismatch"
+        );
+    }
+    let force_on: OpenRequest = serde_json::from_str(
+        r#"{"connect_addr":"192.168.1.10:9901","bitrate_bps":30000000,"still_refinement_enabled":true}"#,
+    )
+    .unwrap();
+    assert!(force_on.into_ui_config(addr).still_refinement_enabled);
+
+    let force_off: OpenRequest = serde_json::from_str(
+        r#"{"connect_addr":"192.168.1.10:9901","bitrate_bps":14000000,"still_refinement_enabled":false}"#,
+    )
+    .unwrap();
+    assert!(!force_off.into_ui_config(addr).still_refinement_enabled);
+}
+
+#[test]
 fn rc_session_close_is_bounded_and_idempotent() {
     // Open a session targeting a blackhole/unreachable address and immediately close it
     let open_req = CString::new(r#"{"connect_addr":"192.0.2.1:9901"}"#).unwrap();

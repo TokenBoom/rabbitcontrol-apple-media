@@ -110,6 +110,8 @@ struct OpenRequest {
     audio_enabled: bool,
     #[serde(default)]
     tools_only: bool,
+    #[serde(default)]
+    still_refinement_enabled: Option<bool>,
 }
 
 impl OpenRequest {
@@ -129,6 +131,9 @@ impl OpenRequest {
             clipboard_enabled: self.clipboard_enabled,
             audio_enabled: self.audio_enabled,
             tools_only: self.tools_only,
+            still_refinement_enabled: self.still_refinement_enabled.unwrap_or_else(|| {
+                rc_client_core::app_prefs::default_still_refinement_for_bitrate(bitrate_bps)
+            }),
             ..UiSessionConfig::default()
         }
     }

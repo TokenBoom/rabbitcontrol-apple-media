@@ -614,6 +614,8 @@ struct ConnectReq {
     #[serde(default)]
     tools_only: bool,
     #[serde(default)]
+    still_refinement_enabled: Option<bool>,
+    #[serde(default)]
     connection_mode: rc_client_core::app_prefs::ConnectionMode,
     #[serde(default)]
     force_relay: bool,
@@ -679,6 +681,9 @@ impl ConnectReq {
             clipboard_enabled: self.clipboard_enabled,
             audio_enabled: self.audio_enabled,
             tools_only: self.tools_only,
+            still_refinement_enabled: self.still_refinement_enabled.unwrap_or_else(|| {
+                rc_client_core::app_prefs::default_still_refinement_for_bitrate(bitrate_bps)
+            }),
             connection_mode: self.connection_mode,
             force_relay: self.force_relay
                 || self.connection_mode == rc_client_core::app_prefs::ConnectionMode::TcpRelay,

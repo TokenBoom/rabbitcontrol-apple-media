@@ -180,6 +180,44 @@ fn connect_req_supports_connection_mode_tools_only_force_relay_and_debug_log_tog
 }
 
 #[test]
+fn connect_req_still_refinement_follows_30m_threshold_and_explicit_override() {
+    for (bps, expected) in [
+        (29_999_999u32, true),
+        (30_000_000u32, false),
+        (36_000_000u32, false),
+    ] {
+        let req: ConnectReq = serde_json::from_str(&format!(
+            r#"{{"target_id":"123456789","bitrate_bps":{bps}}}"#
+        ))
+        .unwrap();
+        let cfg = req.into_ui_config(None, true, None, None);
+        assert_eq!(
+            cfg.still_refinement_enabled, expected,
+            "bitrate_bps={bps} default mismatch"
+        );
+    }
+    let force_on: ConnectReq = serde_json::from_str(
+        r#"{"target_id":"123456789","bitrate_bps":30000000,"still_refinement_enabled":true}"#,
+    )
+    .unwrap();
+    assert!(
+        force_on
+            .into_ui_config(None, true, None, None)
+            .still_refinement_enabled
+    );
+
+    let force_off: ConnectReq = serde_json::from_str(
+        r#"{"target_id":"123456789","bitrate_bps":14000000,"still_refinement_enabled":false}"#,
+    )
+    .unwrap();
+    assert!(
+        !force_off
+            .into_ui_config(None, true, None, None)
+            .still_refinement_enabled
+    );
+}
+
+#[test]
 fn rc_session_open_without_mtls_fails_closed_with_pki_cert_missing() {
     use crate::session::{rc_session_close, rc_session_open, rc_session_poll};
     use rc_client_core::ui_error::codes;
