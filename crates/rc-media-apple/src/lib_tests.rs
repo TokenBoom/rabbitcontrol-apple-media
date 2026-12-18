@@ -229,3 +229,10 @@ fn codec_evidence_snapshot_and_attempt_factory_are_honest() {
         assert!(!av1_ev.has_candidate);
     }
 }
+
+#[test]
+fn apple_media_provider_reports_client_clock_wrap_only() {
+    let provider = AppleMediaProvider;
+    assert!(provider.supports_client_clock_wrap());
+    assert!(!provider.supports_host_clock_wrap());
+}

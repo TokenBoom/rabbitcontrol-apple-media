@@ -83,6 +83,9 @@ impl RateLimitedWarn {
     }
 }
 
+/// 跨回绕后过渡宽限窗上限（微秒）：覆盖紧随回绕后交错到达的 IDR(50-150ms) / P(6-25ms) 截止时间。
+const WRAP_GRACE_WINDOW_US: u32 = 200_000;
+
 /// VideoToolbox 硬件 H.264/HEVC/AV1 解码器（实现 [`Decoder`](rc_decode::Decoder)）。
 ///
 /// - 构造不碰 FFI：会话惰性建立（首个带完整参数集的 IDR），
@@ -111,6 +114,10 @@ pub struct VtDecoder {
     clock_us: u32,
     /// 上一次推进逻辑时钟的墙钟完成点，用于消除 2-deep 并行重叠双算与渲染等待污染。
     last_clock_advance: Option<Instant>,
+    /// 上一次通过预检的非哨兵调用方截止时刻与墙钟点，用于检测 71.58 分钟 `u32` 回绕（含长静屏跨整圈）。
+    last_deadline: Option<(u32, Instant)>,
+    /// 是否处于刚跨 `u32::MAX → 0` 回绕后的 `[0, WRAP_GRACE_WINDOW_US)` 过渡宽限窗内。
+    in_wrap_grace: bool,
     /// 可复用的 NAL 范围暂存区（避免每帧分配 `Vec<(u8, &[u8])>`）。
     nals_scratch: Vec<(u8, Range<usize>)>,
     /// 可复用的 AV1 OBU 范围暂存区（零拷贝切分 OBU 序列，不动 H.264/HEVC 热路径）。
@@ -154,6 +161,8 @@ impl VtDecoder {
             chain_break_epoch: 0,
             clock_us: 0,
             last_clock_advance: None,
+            last_deadline: None,
+            in_wrap_grace: false,
             nals_scratch: Vec::with_capacity(8),
             obu_scratch: Vec::new(),
             avcc_scratch: ffi::block_buf::new_scratch_block(),
@@ -308,11 +317,96 @@ impl VtDecoder {
             .is_some_and(|s| s.inner.has_idr_in_flight_after(epoch))
     }
 
-    /// 推进逻辑时钟（按实测墙钟耗时，饱和到 u32::MAX）并返回完成时刻。
+    /// 推进逻辑时钟（按实测墙钟耗时，模 `2^32` 连续回绕）并返回完成时刻。
     fn advance_clock(&mut self, elapsed: Duration) -> Timestamp {
-        let us = u32::try_from(elapsed.as_micros()).unwrap_or(u32::MAX);
-        self.clock_us = self.clock_us.saturating_add(us);
+        let us = elapsed.as_micros() as u32;
+        self.clock_us = self.clock_us.wrapping_add(us);
         Timestamp(self.clock_us)
+    }
+
+    /// 检查 `deadline_ts` 预检并同步 32-bit 回绕状态（超时路径不改变内部状态）。
+    pub(crate) fn check_deadline_and_sync_clock(&mut self, deadline_ts: Timestamp) -> Result<()> {
+        self.check_deadline_and_sync_clock_at(deadline_ts, Instant::now())
+    }
+
+    /// 带显式墙钟注入的 `deadline_ts` 预检与回绕同步（便于确定性测试长静屏跨整圈）。
+    ///
+    /// 解决低占空比 `clock_us`（仅累加实际解码耗时 ~10-35%）与 100% 墙钟推进的 `deadline_ts`
+    /// 在 71.58 分钟回绕后出现的长期假超时：
+    /// 1) `Timestamp(u32::MAX)` 无限哨兵直接放行且不污染 `last_deadline`；
+    /// 2) 依据「前半高半圈 `> u32::MAX/2` 落回低半圈 `< u32::MAX/2`」或「墙钟流逝已跨整圈 `2^32 µs`」
+    ///    精准识别真实 71.58 分钟回绕（同时绝不误吞常规短时紧截止超时测试）；
+    /// 3) 回绕后 `[0, 200ms)` 过渡窗内兼容 IDR→P 预算交错与窄窗连帧。
+    pub(crate) fn check_deadline_and_sync_clock_at(
+        &mut self,
+        deadline_ts: Timestamp,
+        now_inst: Instant,
+    ) -> Result<()> {
+        if deadline_ts == Timestamp(u32::MAX) {
+            return Ok(());
+        }
+        let caller_wrapped = self.last_deadline.is_some_and(|(prev_dl, prev_at)| {
+            let wall_elapsed_us = now_inst.saturating_duration_since(prev_at).as_micros();
+            let projected = u128::from(prev_dl) + wall_elapsed_us;
+            (prev_dl > (u32::MAX / 2) && deadline_ts.0 < (u32::MAX / 2))
+                || projected >= (1u128 << 32)
+                || (deadline_ts.0 < WRAP_GRACE_WINDOW_US
+                    && projected + u128::from(WRAP_GRACE_WINDOW_US) >= (1u128 << 32))
+        });
+        if (caller_wrapped || self.in_wrap_grace) && deadline_ts.0 < WRAP_GRACE_WINDOW_US {
+            self.clock_us = 0;
+            self.last_clock_advance = None;
+            self.in_wrap_grace = true;
+            self.last_deadline = Some((deadline_ts.0, now_inst));
+            return Ok(());
+        }
+        let base_clock = if caller_wrapped { 0 } else { self.clock_us };
+        let (est_done_u32, wrapped_add) = base_clock.overflowing_add(ESTIMATED_DECODE_COST_US);
+        let timed_out_us = if wrapped_add {
+            if deadline_ts.0 < base_clock {
+                (est_done_u32 > deadline_ts.0).then(|| est_done_u32 - deadline_ts.0)
+            } else {
+                Some(
+                    (u32::MAX - deadline_ts.0)
+                        .saturating_add(1)
+                        .saturating_add(est_done_u32),
+                )
+            }
+        } else if est_done_u32 > deadline_ts.0 {
+            Some(est_done_u32 - deadline_ts.0)
+        } else {
+            None
+        };
+        if let Some(over_us) = timed_out_us {
+            return Err(Error::Timeout(Duration::from_micros(u64::from(over_us))));
+        }
+        if caller_wrapped {
+            self.clock_us = 0;
+            self.last_clock_advance = None;
+        }
+        self.in_wrap_grace = false;
+        self.last_deadline = Some((deadline_ts.0, now_inst));
+        Ok(())
+    }
+
+    /// 换算本次送入 VideoToolbox 的墙钟等待/看门狗预算（兼容 `Timestamp(u32::MAX)` 哨兵与回绕过渡窗）。
+    pub(crate) fn compute_decode_budget(
+        &self,
+        deadline_ts: Timestamp,
+        max_budget_us: u32,
+    ) -> Duration {
+        if deadline_ts == Timestamp(u32::MAX) || self.in_wrap_grace {
+            return Duration::from_micros(u64::from(max_budget_us));
+        }
+        let raw_us = if deadline_ts.0 >= self.clock_us {
+            deadline_ts.0 - self.clock_us
+        } else if self.clock_us.overflowing_add(ESTIMATED_DECODE_COST_US).1 {
+            deadline_ts.0.wrapping_sub(self.clock_us)
+        } else {
+            0
+        }
+        .max(1);
+        Duration::from_micros(u64::from(raw_us.min(max_budget_us)))
     }
 
     /// 按非重叠硬件解码区间推进逻辑时钟：在 2-deep 并行重叠或调用方 VSync 阻塞场景下，
@@ -399,8 +493,7 @@ impl Decoder for VtDecoder {
                     .checked_add(1)
                     .ok_or_else(|| Error::Decoder("会话帧号耗尽 u64".to_string()))?;
                 let max_budget_us = if content_is_idr { 100_000 } else { 25_000 };
-                let raw_budget_us = deadline_ts.0.saturating_sub(self.clock_us).max(1);
-                let budget = Duration::from_micros(u64::from(raw_budget_us.min(max_budget_us)));
+                let budget = self.compute_decode_budget(deadline_ts, max_budget_us);
                 let Some(active) = self.session.as_mut() else {
                     return Ok(DecodeSubmitStatus::NeedKeyframe);
                 };
@@ -533,8 +626,7 @@ impl VtDecoder {
             .checked_add(1)
             .ok_or_else(|| Error::Decoder("会话帧号耗尽 u64".to_string()))?;
         let max_wait_us = if content_is_idr { 100_000 } else { 25_000 };
-        let raw_wait_us = deadline_ts.0.saturating_sub(self.clock_us).max(1);
-        let wait = Duration::from_micros(u64::from(raw_wait_us.min(max_wait_us)));
+        let wait = self.compute_decode_budget(deadline_ts, max_wait_us);
         let Some(active) = self.session.as_mut() else {
             return Ok(DecodeOutput::NeedKeyframe);
         };
@@ -578,12 +670,6 @@ impl VtDecoder {
         deadline_ts: Timestamp,
         pipelined: bool,
     ) -> Result<PrepareOutcome> {
-        // 若调用方会话时间戳从高值回绕或被重置，归零逻辑时钟以防假超时。
-        if deadline_ts.0 < self.clock_us && self.clock_us.wrapping_sub(deadline_ts.0) > u32::MAX / 2
-        {
-            self.clock_us = 0;
-            self.last_clock_advance = None;
-        }
         match self.cfg.codec {
             Codec::H264 => self.prepare_h264(data, kind, deadline_ts, pipelined),
             Codec::Hevc => self.prepare_hevc(data, kind, deadline_ts, pipelined),
@@ -652,12 +738,7 @@ impl VtDecoder {
             _ => {}
         }
 
-        let est_done_us = self.clock_us.saturating_add(ESTIMATED_DECODE_COST_US);
-        if est_done_us > deadline_ts.0 {
-            return Err(Error::Timeout(Duration::from_micros(u64::from(
-                est_done_us - deadline_ts.0,
-            ))));
-        }
+        self.check_deadline_and_sync_clock(deadline_ts)?;
 
         let chain_available = self.gate.is_ok() || (pipelined && self.has_idr_in_flight());
         if !chain_available && !content_is_idr {
@@ -755,12 +836,7 @@ impl VtDecoder {
             _ => {}
         }
 
-        let est_done_us = self.clock_us.saturating_add(ESTIMATED_DECODE_COST_US);
-        if est_done_us > deadline_ts.0 {
-            return Err(Error::Timeout(Duration::from_micros(u64::from(
-                est_done_us - deadline_ts.0,
-            ))));
-        }
+        self.check_deadline_and_sync_clock(deadline_ts)?;
 
         let chain_available = self.gate.is_ok() || (pipelined && self.has_idr_in_flight());
         if !chain_available && !content_is_idr {
@@ -862,17 +938,17 @@ impl VtDecoder {
             None
         };
 
-        let cur_av1 = match self.session.as_ref().map(|s| &s.params) {
+        let cur_reduced_still = matches!(
+            self.session.as_ref().map(|s| &s.params),
             Some(SessionParams::Av1 {
-                av1c,
-                reduced_still_picture_header,
-            }) => Some((av1c.as_slice(), *reduced_still_picture_header)),
-            _ => None,
-        };
+                reduced_still_picture_header: true,
+                ..
+            })
+        );
         let reduced_still = parsed_seq
             .as_ref()
             .map(|(s, _)| s.reduced_still_picture_header)
-            .unwrap_or_else(|| cur_av1.is_some_and(|(_, r)| r));
+            .unwrap_or(cur_reduced_still);
 
         let content_is_idr = match crate::av1_obu::classify_frame_is_keyframe(
             data,
@@ -893,12 +969,7 @@ impl VtDecoder {
             _ => {}
         }
 
-        let est_done_us = self.clock_us.saturating_add(ESTIMATED_DECODE_COST_US);
-        if est_done_us > deadline_ts.0 {
-            return Err(Error::Timeout(Duration::from_micros(u64::from(
-                est_done_us - deadline_ts.0,
-            ))));
-        }
+        self.check_deadline_and_sync_clock(deadline_ts)?;
 
         let chain_available = self.gate.is_ok() || (pipelined && self.has_idr_in_flight());
         if !chain_available && !content_is_idr {
@@ -910,7 +981,10 @@ impl VtDecoder {
                 Ok(v) => v,
                 Err(e) => return Ok(self.drop_invalid_frame(&e.to_string())),
             };
-            let same_as_active = cur_av1.is_some_and(|(cur, _)| cur == av1c.as_slice());
+            let same_as_active = match self.session.as_ref().map(|s| &s.params) {
+                Some(SessionParams::Av1 { av1c: cur, .. }) => cur.as_slice() == av1c.as_slice(),
+                _ => false,
+            };
             if !content_is_idr {
                 if !same_as_active {
                     return Ok(

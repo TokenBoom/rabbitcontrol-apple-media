@@ -754,4 +754,97 @@ mod gates_no_gpu {
         assert!(!err.is_fatal(), "超时应为可恢复非致命错误");
         assert!(dec.needs_keyframe(), "超时后必须置位断链以索取新 IDR");
     }
+
+    /// 回归：71.58 分钟回绕时低占空比 `clock_us`（如 1000s < u32::MAX/2）绝不能导致
+    /// 持续假超时黑屏，且 IDR→P 交错、窄窗连帧、长静屏与 `u32::MAX` 哨兵全部免疫。
+    #[test]
+    fn deadline_precheck_survives_u32_wrap_with_lagging_decode_clock() {
+        let mut dec = VtDecoder::new(VtDecoderConfig::default()).expect("配置合法");
+        // 1) 模拟运行 71.58 分钟：调用方 deadline 接近 u32::MAX，但解码钟仅累加了 1000s (< u32::MAX/2)
+        dec.check_deadline_and_sync_clock(Timestamp(u32::MAX - 30_000))
+            .expect("回绕前正常");
+        let t0 = std::time::Instant::now();
+        let _ = dec.advance_clock_span(t0, t0 + std::time::Duration::from_secs(1_000));
+
+        // 2) 调用方 IDR(50ms) 先跨回绕到 29_999，紧跟回落至未回绕 P 帧 u32::MAX - 5_000，再回绕到 2_666 / 499 / 1_499
+        for dl in [29_999u32, u32::MAX - 5_000, 2_666, 499, 1_499] {
+            dec.check_deadline_and_sync_clock(Timestamp(dl))
+                .expect("跨回绕交错与过渡窗内不得假超时");
+            assert_eq!(
+                dec.compute_decode_budget(Timestamp(dl), 25_000),
+                std::time::Duration::from_micros(25_000),
+                "回绕过渡窗与交错帧必须保留完整 VT 解码预算，不能压缩为 {dl}µs"
+            );
+        }
+        // 离开 200ms 过渡窗后恢复正常计时
+        dec.check_deadline_and_sync_clock(Timestamp(250_000))
+            .expect("离开过渡窗后正常");
+
+        // 3) 41m34.937s 静屏唤醒首帧为更大预算 IDR（prev_dl=1_800_006_000, deadline=20_000），
+        //    以及 72 分钟整圈静屏（prev_dl=100_000）均不得误报超时。
+        let t_static_start = t0 + std::time::Duration::from_secs(2_000);
+        dec.check_deadline_and_sync_clock_at(Timestamp(1_800_006_000), t_static_start)
+            .expect("静屏前正常");
+        let _ = dec.advance_clock_span(
+            t_static_start,
+            t_static_start + std::time::Duration::from_secs(300),
+        );
+        dec.check_deadline_and_sync_clock_at(
+            Timestamp(20_000),
+            t_static_start + std::time::Duration::from_micros(2_494_937_296),
+        )
+        .expect("长静屏唤醒跨回绕 IDR（预算放大导致 projected 略小于 2^32）不得假超时");
+
+        let t_full_rev = t_static_start + std::time::Duration::from_secs(3_000);
+        dec.check_deadline_and_sync_clock_at(Timestamp(100_000), t_full_rev)
+            .expect("72m 静屏前正常");
+        dec.check_deadline_and_sync_clock_at(
+            Timestamp(250_000),
+            t_full_rev + std::time::Duration::from_secs(4_320),
+        )
+        .expect("72 分钟整圈静屏唤醒不得假超时");
+
+        // 4) Timestamp(u32::MAX) 哨兵不污染 last_deadline，常规短时紧截止仍精确报 Timeout
+        let mut dec2 = VtDecoder::new(VtDecoderConfig::default()).expect("配置合法");
+        dec2.check_deadline_and_sync_clock(Timestamp(u32::MAX))
+            .expect("无限哨兵放行");
+        assert_eq!(
+            dec2.compute_decode_budget(Timestamp(u32::MAX), 25_000),
+            std::time::Duration::from_micros(25_000)
+        );
+        // 紧随哨兵的真实紧截止（1000µs < ESTIMATED_DECODE_COST_US=3000µs）仍必须准确报 Timeout
+        assert!(matches!(
+            dec2.check_deadline_and_sync_clock(Timestamp(1_000)),
+            Err(Error::Timeout(_))
+        ));
+        // prev_dl=10_000_000 紧接 deadline=1_000 仍须报 Timeout
+        dec2.check_deadline_and_sync_clock(Timestamp(10_000_000))
+            .expect("正常帧");
+        assert!(matches!(
+            dec2.check_deadline_and_sync_clock(Timestamp(1_000)),
+            Err(Error::Timeout(_))
+        ));
+
+        // 5) clock_us 临近 u32::MAX 时（u32::MAX - 1_000）：哨兵放行且跨回绕 deadline=10_000 预算精确为 11_001µs
+        let mut dec3 = VtDecoder::new(VtDecoderConfig::default()).expect("配置合法");
+        let t_near_max = std::time::Instant::now();
+        let _ = dec3.advance_clock_span(
+            t_near_max,
+            t_near_max + std::time::Duration::from_micros(u64::from(u32::MAX - 1_000)),
+        );
+        dec3.check_deadline_and_sync_clock(Timestamp(u32::MAX))
+            .expect("clock_us 临近 u32::MAX 时哨兵放行");
+        dec3.check_deadline_and_sync_clock(Timestamp(10_000))
+            .expect("clock_us 临近 u32::MAX 时跨回绕 deadline=10_000 应放行");
+        assert_eq!(
+            dec3.compute_decode_budget(Timestamp(10_000), 25_000),
+            std::time::Duration::from_micros(11_001),
+            "clock_us 临近 u32::MAX 跨回绕时预算必须为精确模差 11_001µs 而非 1µs"
+        );
+
+        // 6) advance_clock 跨 u32::MAX 模回绕而不饱和锁死
+        let t2 = std::time::Instant::now();
+        let ts_wrap = dec2.advance_clock_span(t2, t2 + std::time::Duration::from_secs(5_000));
+        assert_ne!(ts_wrap, Timestamp(u32::MAX), "逻辑时钟不得饱和在 u32::MAX");
+    }
 }

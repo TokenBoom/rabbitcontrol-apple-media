@@ -519,6 +519,10 @@ impl PlatformMediaProvider for AppleMediaProvider {
             acceleration,
         })
     }
+
+    fn supports_client_clock_wrap(&self) -> bool {
+        true
+    }
 }
 
 struct AppleMediaHooks;
