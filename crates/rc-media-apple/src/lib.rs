@@ -28,6 +28,7 @@ use rc_types::{Error, Result, Timestamp};
 #[cfg(any(target_os = "ios", test))]
 mod clipboard;
 mod ffi_guard;
+pub mod hw_fingerprint;
 pub mod net_iface;
 #[cfg(any(target_os = "ios", test))]
 mod playback;
@@ -346,6 +347,10 @@ impl PlatformMediaProvider for AppleMediaProvider {
 
     fn supports_hevc_decode(&self) -> bool {
         self.supports_hevc()
+    }
+
+    fn hardware_cache_fingerprint(&self) -> Option<(String, String)> {
+        Some(hw_fingerprint::apple_hardware_cache_fingerprint())
     }
 
     fn encode_capabilities(&self) -> Vec<CodecCapability> {

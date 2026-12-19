@@ -510,6 +510,7 @@ fn session_command_and_display_config_support_av1() {
         requested_fps: None,
         capture_backend: None,
         encoder_hardware: None,
+        refinement_caps: None,
     };
     let normalized = normalize_session_update_for_ios(cfg_update);
     let cfg_json = serde_json::to_value(&normalized).unwrap();
